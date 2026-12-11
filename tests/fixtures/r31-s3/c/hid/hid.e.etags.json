@@ -1,0 +1,74 @@
+{
+  "0x04010001": {
+    "kind": "method",
+    "name": "_启动子程序",
+    "file": "代码/main.static.e.txt",
+    "line": 4,
+    "column": 1,
+    "offset": 49
+  },
+  "0x04E00001": {
+    "kind": "method",
+    "name": "__ecmod0_m_04010001",
+    "file": "",
+    "line": 0,
+    "column": 0,
+    "offset": 257
+  },
+  "0x04E00002": {
+    "kind": "method",
+    "name": "接口y",
+    "file": "",
+    "line": 0,
+    "column": 0,
+    "offset": 362
+  },
+  "0x04E00005": {
+    "kind": "method",
+    "name": "__ecmod1_m_04010001",
+    "file": "",
+    "line": 0,
+    "column": 0,
+    "offset": 256
+  },
+  "0x04E00006": {
+    "kind": "method",
+    "name": "接口x",
+    "file": "",
+    "line": 0,
+    "column": 0,
+    "offset": 361
+  },
+  "0x09010001": {
+    "kind": "assembly",
+    "name": "程序集1",
+    "file": "代码/main.static.e.txt",
+    "line": 3,
+    "column": 1,
+    "offset": 27
+  },
+  "0x09E00003": {
+    "kind": "assembly",
+    "name": "__ecmod0_asm_09E00003",
+    "file": "",
+    "line": 0,
+    "column": 0,
+    "offset": 0
+  },
+  "0x09E00007": {
+    "kind": "assembly",
+    "name": "__ecmod1_asm_09E00007",
+    "file": "",
+    "line": 0,
+    "column": 0,
+    "offset": 0
+  },
+  "0x25E00004": {
+    "kind": "variable",
+    "name": "",
+    "file": "",
+    "line": 0,
+    "column": 0,
+    "offset": 403
+  }
+}

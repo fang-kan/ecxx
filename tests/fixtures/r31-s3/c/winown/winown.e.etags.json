@@ -1,0 +1,26 @@
+{
+  "0x04010001": {
+    "kind": "method",
+    "name": "_启动子程序",
+    "file": "代码/main.static.e.txt",
+    "line": 5,
+    "column": 1,
+    "offset": 66
+  },
+  "0x09010001": {
+    "kind": "assembly",
+    "name": "程序集1",
+    "file": "代码/main.static.e.txt",
+    "line": 4,
+    "column": 1,
+    "offset": 44
+  },
+  "0x19010005": {
+    "kind": "assembly",
+    "name": "窗口程序集_窗口1",
+    "file": "代码/窗口程序集_窗口1.form.e.txt",
+    "line": 4,
+    "column": 1,
+    "offset": 44
+  }
+}

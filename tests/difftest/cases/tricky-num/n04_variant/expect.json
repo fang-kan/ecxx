@@ -1,0 +1,5 @@
+{
+  "result": "runtime_output",
+  "reason": "批 101：ecxx 调用方改为 ECL 自然宽度帧（具体实参 4B/8B，不装箱 12B）后，与 ECL 1.2.5.7 一致输出 0|0：被调方仍按 12B 读 ALL 形参，dt 为栈残留（ECL 固有缺陷，batch65 §0 #3/#4）。",
+  "expected_exit": 0
+}

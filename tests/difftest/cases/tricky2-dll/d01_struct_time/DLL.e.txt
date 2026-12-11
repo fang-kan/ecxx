@@ -1,0 +1,5 @@
+.版本 2
+.DLL命令 取本地时间, , "kernel32.dll", "GetLocalTime"
+.参数 系统时间, SYSTEMTIME, 参考
+.DLL命令 取语言, 短整数型, "kernel32.dll", "GetSystemDefaultLangID"
+.DLL命令 取ACP, 整数型, "kernel32.dll", "GetACP"

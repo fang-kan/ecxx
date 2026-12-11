@@ -1,0 +1,11 @@
+.版本 2
+.DLL命令 取ACP, 整数型, "kernel32.dll", "GetACP"
+.DLL命令 串长, 整数型, "kernel32.dll", "lstrlenA"
+.参数 s, 文本型
+.DLL命令 乘除, 整数型, "kernel32.dll", "MulDiv"
+.参数 a, 整数型
+.参数 b, 整数型
+.参数 c, 整数型
+.DLL命令 睡眠, , "kernel32.dll", "Sleep"
+.参数 ms, 整数型
+.DLL命令 取进程, 整数型, "kernel32.dll", "GetCurrentProcessId"

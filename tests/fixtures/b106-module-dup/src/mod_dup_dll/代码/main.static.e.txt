@@ -1,0 +1,4 @@
+.版本 2
+.支持库 krnln
+.DLL命令 dupDLLA, 整数型, "kernel32.dll", "GetTickCount", 公开
+.DLL命令 dupDLLB, 整数型, "kernel32.dll", "GetTickCount", 公开

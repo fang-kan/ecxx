@@ -1,0 +1,5 @@
+{
+  "result": "compile_error",
+  "ecxx_contains": ["BIND_NOT_FOUND"],
+  "ecl_contains": ["错误(30)"]
+}

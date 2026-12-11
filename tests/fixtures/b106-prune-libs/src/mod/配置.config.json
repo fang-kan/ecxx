@@ -1,0 +1,16 @@
+{
+    "程序类型": 1000,
+    "名称": "prunelib",
+    "作者": "",
+    "描述": "B106 prune module: private dead() uses rocket_support",
+    "版本": {
+        "主版本": 1,
+        "次版本": 0
+    },
+    "支持库": [
+        "krnln",
+        "spec",
+        "rocket_support"
+    ],
+    "模块": []
+}

@@ -1,0 +1,13 @@
+# 统一使用 LF，避免 Windows 上自动转换换行
+* text=auto eol=lf
+
+# 二进制文件
+*.exe binary
+*.png binary
+*.ico binary
+*.lib binary
+*.obj binary
+*.ec binary
+*.epk binary
+*.e binary
+*.zip binary

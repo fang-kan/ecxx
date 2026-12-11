@@ -1,0 +1,4 @@
+.版本 2
+.DLL命令 取系统目录, 整数型, "kernel32.dll", "GetWindowsDirectoryA"
+.参数 缓冲, 文本型
+.参数 长度, 整数型

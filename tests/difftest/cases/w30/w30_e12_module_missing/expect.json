@@ -1,0 +1,5 @@
+{
+  "result": "compile_error",
+  "ecxx_contains": ["BIND_RECEIVER_UNKNOWN"],
+  "ecl_contains": ["错误(33)"]
+}

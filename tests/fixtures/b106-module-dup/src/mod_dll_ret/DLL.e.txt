@@ -1,0 +1,3 @@
+.版本 2
+.支持库 krnln
+.DLL命令 badRet, 字节集, "kernel32.dll", "GetTickCount", 公开

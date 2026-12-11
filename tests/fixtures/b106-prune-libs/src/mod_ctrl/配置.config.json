@@ -1,0 +1,15 @@
+{
+    "程序类型": 1000,
+    "名称": "prunectrl",
+    "作者": "",
+    "描述": "B106 prune control module: dead() has no third-party reference",
+    "版本": {
+        "主版本": 1,
+        "次版本": 0
+    },
+    "支持库": [
+        "krnln",
+        "spec"
+    ],
+    "模块": []
+}

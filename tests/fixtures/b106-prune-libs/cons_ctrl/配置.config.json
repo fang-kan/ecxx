@@ -1,0 +1,16 @@
+{
+    "程序类型": 1,
+    "名称": "cons_ctrl",
+    "作者": "",
+    "描述": "B106 prune control consumer: only calls public pub()",
+    "版本": {
+        "主版本": 1,
+        "次版本": 0
+    },
+    "支持库": [
+        "krnln"
+    ],
+    "模块": [
+        "prunectrl.ec"
+    ]
+}

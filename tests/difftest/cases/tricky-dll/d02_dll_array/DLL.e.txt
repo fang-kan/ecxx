@@ -1,0 +1,7 @@
+.版本 2
+.DLL命令 填内存, , "ntdll.dll", "RtlFillMemory"
+.参数 目标, 整数型, 数组
+.参数 字节数, 整数型
+.参数 填充值, 整数型
+.DLL命令 取模块句柄, 整数型, "kernel32.dll", "GetModuleHandleA"
+.参数 名称, 文本型

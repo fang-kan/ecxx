@@ -1,0 +1,2 @@
+.版本 2
+.DLL命令 取当前进程, 整数型, 公开, "kernel32.dll", "GetCurrentProcessId"

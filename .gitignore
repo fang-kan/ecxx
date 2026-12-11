@@ -1,0 +1,22 @@
+# 构建产物（bin/ 内为发布二进制，保留）
+/build/
+/out/
+/obj/
+/obj-slim/
+
+# 临时/探针/日志
+/tmp/
+/scripts/tmp/
+*.log
+*.tmp
+*.probe.txt
+*.samples.txt
+
+# 编辑器/系统
+.vs/
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+Thumbs.db
+desktop.ini

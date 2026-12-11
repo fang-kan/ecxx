@@ -1,0 +1,7 @@
+.版本 2
+.支持库 krnln
+.程序集 程序集1
+.DLL命令 模块PID, 整数型, "kernel32.dll", "GetCurrentProcessId"
+.子程序 _启动子程序, 整数型
+    标准输出 (, 到文本 (模块PID ()))
+    返回 (0)

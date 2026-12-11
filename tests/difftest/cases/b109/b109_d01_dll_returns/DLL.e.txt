@@ -1,0 +1,14 @@
+.版本 2
+.DLL命令 取ACP, 整数型, "kernel32.dll", "GetACP"
+.DLL命令 串复制, 文本型, "kernel32.dll", "lstrcpynA"
+.参数 目标, 文本型
+.参数 源, 文本型
+.参数 长度, 整数型
+.DLL命令 舍入D, 双精度小数型, "oleaut32.dll", "VarR8Round"
+.参数 数值, 双精度小数型
+.参数 位数, 整数型
+.DLL命令 取语言, 短整数型, "kernel32.dll", "GetSystemDefaultLangID"
+.DLL命令 睡眠, , "kernel32.dll", "Sleep"
+.参数 ms, 整数型
+.DLL命令 关闭句柄, 逻辑型, "kernel32.dll", "CloseHandle"
+.参数 句柄, 逻辑型
