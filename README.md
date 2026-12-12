@@ -26,6 +26,9 @@
 `ecxx-gui.exe` 需要与 `ecxx.exe`（或 `ecxx-slim.exe` 改名）放在同一目录，
 或让 `ecxx.exe` 位于 `PATH` 中。详见 `tools/ecxx-gui/README.md`。
 
+也可直接从 [Releases](https://github.com/fang-kan/ecxx/releases) 下载
+`ecxx-0.1.1-win32.zip`（三个 exe + `README.md` + `LICENSE`）。
+
 > 运行生成的程序前，请先阅读本文「自动化与安全」一节。
 
 ## 快速开始
