@@ -1704,6 +1704,45 @@ void apply_component_return(CommandReturn& returns,
     returns.type_code = (high << 16) | code;
 }
 
+// 第三方/模块库「盒式对象」返回（元素/组件/枚举之外的库类型，例如 e2ee
+// `存取列表`/`存取键值表`/`网站服务器`）：元数据的裸 ret_type 是类型表
+// 下标 +1。ECL LinkImage 调用只在 eax 取 4B 不透明对象块指针，与
+// `data_layout.cpp` 的 is_library_box 变量同型；因此按 Int 同宽建模，
+// 与 map_command_return 的 case 0x4 一致，dt 保留裸类型码。具体所有权/
+// 释放语义未确证（记 backlog），不参与文本释放。
+// 只放行第三方/模块库（high >= 2）；krnln（high==1）系统类型保持既有语义。
+void apply_boxed_object_return(CommandReturn& returns,
+                               const libmeta::LibraryInfo& library,
+                               std::uint32_t high) {
+    if (returns.supported || high < 2u) return;
+    const std::uint32_t code = returns.dt;
+    if (code == 0 || code > library.types.size()) return;
+    const libmeta::DataTypeInfo& type = library.types[code - 1u];
+    if ((type.state & (1u << 22)) != 0) return;  // 枚举
+    if ((type.state & 0x40u) != 0) return;       // 组件型（LDT_WIN_UNIT）
+    if (type.element_count > 0 || !type.elements.empty()) return;  // 元素型
+    returns.type = ValueType::Int;
+    returns.has_value = true;
+    returns.supported = true;
+    returns.dt = code;
+}
+
+// W22a2 动态库命令实参白名单：只放行与静态路径共用同一 12B MDATA 编组
+// 的标量/文本/字节集/通用型/语句型/本库类型。B26 日期时间型
+// （0x80000003）由下方 `declared == kDtDate && type == Double` 写成
+// 8B double 槽并回填 dt，动态路径只需在此放行；数组/引用/结构/函数
+// 指针等未验证类型仍明确报未实现，不猜测 ABI。
+bool dynamic_argument_type_supported(std::uint32_t declared_type) {
+    const bool own_library_type =
+        declared_type != 0 && (declared_type >> 16) == 0;
+    return declared_type == 0 || declared_type == kDtInt ||
+           declared_type == kDtBool || declared_type == kDtDouble ||
+           declared_type == kDtFloat || declared_type == kDtText ||
+           declared_type == kDtBin || declared_type == kDtAll ||
+           declared_type == kDtStatement || declared_type == kDtDate ||
+           own_library_type;
+}
+
 // 静态命令符号缓存键：模块私有库的 ref.lib 都是 0xFFFF 哨兵，必须把
 // module_lib 混入键，否则 dp1/commobj 等同下标命令会互相命中。
 common::Result<ResolvedCommand> resolve_library_command(
@@ -1763,6 +1802,8 @@ common::Result<ResolvedCommand> resolve_library_command(
                                         ref_library_type_high(ref));
             apply_component_return(result.returns, *info,
                                    ref_library_type_high(ref));
+            apply_boxed_object_return(result.returns, *info,
+                                      ref_library_type_high(ref));
             return result;
         }
         // W22b：非 krnln 静态支持库。命令名/参数/返回类型全部来自本机
@@ -1828,6 +1869,8 @@ common::Result<ResolvedCommand> resolve_library_command(
                                         ref_library_type_high(ref));
             apply_component_return(result.returns, *info,
                                    ref_library_type_high(ref));
+            apply_boxed_object_return(result.returns, *info,
+                                      ref_library_type_high(ref));
             return result;
         }
     }
@@ -1878,6 +1921,8 @@ common::Result<ResolvedCommand> resolve_library_command(
                                 ref_library_type_high(ref));
     apply_component_return(result.returns, *ctx.krnln,
                            ref_library_type_high(ref));
+    apply_boxed_object_return(result.returns, *ctx.krnln,
+                              ref_library_type_high(ref));
     return result;
 }
 
@@ -2491,15 +2536,7 @@ common::Status emit_library_call(Context& ctx, const ast::Ref& ref, const ast::R
         if (dynamic_call && arg_index < command.args.size()) {
             const std::uint32_t declared_type =
                 command.args[arg_index].type;
-            const bool own_library_type =
-                declared_type != 0 && (declared_type >> 16) == 0;
-            const bool supported =
-                declared_type == 0 || declared_type == kDtInt ||
-                declared_type == kDtBool || declared_type == kDtDouble ||
-                declared_type == kDtFloat || declared_type == kDtText ||
-                declared_type == kDtBin || declared_type == kDtAll ||
-                declared_type == kDtStatement || own_library_type;
-            if (!supported) {
+            if (!dynamic_argument_type_supported(declared_type)) {
                 return common::Status::failure(
                     "codegen not implemented for dynamic argument type 0x" +
                     std::to_string(declared_type) + " at " +

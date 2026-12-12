@@ -985,6 +985,21 @@ static int run_self_test_mode(std::ostream& out,
         << " link=" << g_w16a_stats.link_exit
         << " run=" << g_w16a_stats.run_exit << "\n";
 
+    for (const TestCase& test : registry.section("W16b")) {
+        if (!selftest_runs(test)) continue;
+        Status status = test.function();
+        std::string label(group_name(test.group));
+        label += '.';
+        label += test.name;
+        if (!status.ok()) {
+            out << "FAIL " << label << ": " << status.to_string() << "\n";
+            out << "W16B:FAIL " << label << ": " << status.to_string() << "\n";
+            return 1;
+        }
+        out << "PASS " << label << "\n";
+    }
+    out << "W16B:OK cases=" << registry.section("W16b").size() << "\n";
+
     for (const TestCase& test : registry.section("C26")) {
         if (!selftest_runs(test)) continue;
         Status status = test.function();

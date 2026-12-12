@@ -8709,6 +8709,115 @@ Status test_c28_typeinfo_gate_relocations() {
     return {};
 }
 
+// W16b：第三方/模块库「盒式对象」返回。元数据裸 ret_type 是类型表下标+1，
+// 类型 state=0x80000000、element_count=0、非枚举/非组件（e2ee `存取列表`
+// 等）。ECL LinkImage 调用只在 eax 取 4B 对象块指针，故按 Int 建模、dt
+// 保留裸类型码（与 map_command_return 的 case 0x4 同型）。
+Status test_w16b_boxed_object_return() {
+    libmeta::LibraryInfo library;
+    libmeta::DataTypeInfo enumerated;
+    enumerated.index = 1;
+    enumerated.state = 1u << 22;  // 枚举
+    libmeta::DataTypeInfo component;
+    component.index = 2;
+    component.state = 0x40u;  // LDT_WIN_UNIT 组件
+    libmeta::DataTypeInfo keyed;
+    keyed.index = 3;
+    keyed.state = 0x80000000u;
+    libmeta::DataTypeInfo boxed;
+    boxed.index = 4;
+    boxed.state = 0x80000000u;
+    libmeta::DataTypeInfo element;
+    element.index = 5;
+    element.state = 0x80000000u;
+    element.element_count = 2;
+    library.types = {enumerated, component, keyed, boxed, element};
+
+    const auto unsupported = [](std::uint32_t dt) {
+        codegen::detail::CommandReturn returns;
+        returns.type = codegen::ValueType::Int;
+        returns.has_value = true;
+        returns.supported = false;
+        returns.dt = dt;
+        return returns;
+    };
+
+    {
+        codegen::detail::CommandReturn returns = unsupported(4);
+        codegen::detail::apply_boxed_object_return(returns, library, 2);
+        if (!returns.supported || !returns.has_value ||
+            returns.type != codegen::ValueType::Int || returns.dt != 4 ||
+            returns.is_all || returns.returns_component) {
+            return fail("boxed_object_return: 裸 ret_type=4 应放行为 Int/dt=4");
+        }
+    }
+    {
+        codegen::detail::CommandReturn returns = unsupported(3);
+        codegen::detail::apply_boxed_object_return(returns, library, 2);
+        if (!returns.supported || returns.type != codegen::ValueType::Int ||
+            returns.dt != 3) {
+            return fail("boxed_object_return: 裸 ret_type=3 应放行");
+        }
+    }
+    const auto rejects = [&](std::uint32_t dt, std::uint32_t high,
+                             const char* what) -> Status {
+        codegen::detail::CommandReturn returns = unsupported(dt);
+        codegen::detail::apply_boxed_object_return(returns, library, high);
+        if (returns.supported) return fail(std::string(what) + " 不应放行");
+        if (returns.type != codegen::ValueType::Int || returns.dt != dt) {
+            return fail(std::string(what) + " 不应改动返回值");
+        }
+        return {};
+    };
+    if (auto status = rejects(1, 2, "枚举"); !status.ok()) return status;
+    if (auto status = rejects(2, 2, "组件"); !status.ok()) return status;
+    if (auto status = rejects(5, 2, "元素型"); !status.ok()) return status;
+    if (auto status = rejects(6, 2, "越界类型码"); !status.ok()) return status;
+    if (auto status = rejects(4, 1, "krnln(high=1)"); !status.ok()) {
+        return status;
+    }
+    {
+        codegen::detail::CommandReturn returns;
+        returns.type = codegen::ValueType::Bool;
+        returns.has_value = true;
+        returns.supported = true;
+        returns.dt = 4;
+        codegen::detail::apply_boxed_object_return(returns, library, 2);
+        if (returns.type != codegen::ValueType::Bool || returns.dt != 4) {
+            return fail("boxed_object_return: 已支持返回不应被覆盖");
+        }
+    }
+    return {};
+}
+
+// W16b：动态实参白名单。B26 日期时间型复用静态路径的 8B double 编组，
+// 只放行该类型；数组/子程序指针/长整数等未验证编组仍必须拒绝。
+Status test_w16b_dynamic_argument_types() {
+    using codegen::detail::dynamic_argument_type_supported;
+    if (!dynamic_argument_type_supported(codegen::detail::kDtDate)) {
+        return fail("dynamic_argument_types: kDtDate 必须放行");
+    }
+    for (const std::uint32_t type :
+         {codegen::detail::kDtInt, codegen::detail::kDtBool,
+          codegen::detail::kDtDouble, codegen::detail::kDtFloat,
+          codegen::detail::kDtText, codegen::detail::kDtBin,
+          codegen::detail::kDtAll, codegen::detail::kDtStatement, 0u,
+          1u /* 本库类型表 1 基下标（高 16 位为 0） */}) {
+        if (!dynamic_argument_type_supported(type)) {
+            return fail("dynamic_argument_types: 已支持类型被拒绝: 0x" +
+                        std::to_string(type));
+        }
+    }
+    for (const std::uint32_t type :
+         {codegen::detail::kDtSubPtr, codegen::detail::kDtInt64}) {
+        if (dynamic_argument_type_supported(type)) {
+            return fail("dynamic_argument_types: 未验证类型被放行: 0x" +
+                        std::to_string(type));
+        }
+    }
+    return {};
+}
+
 constexpr TestCase kW16aTests[] = {
     {"coff_writer", TestGroup::kCodegen, &test_w16a_coff_writer},
     {"templates", TestGroup::kCodegen, &test_w16a_templates},
@@ -8717,10 +8826,17 @@ constexpr TestCase kW16aTests[] = {
     {"nested_output", TestGroup::kCodegen, &test_w16a_nested_output, true},
     {"b74_dll_template", TestGroup::kCodegen, &test_b74_dll_template},
 };
+constexpr TestCase kW16bTests[] = {
+    {"boxed_object_return", TestGroup::kCodegen,
+     &test_w16b_boxed_object_return},
+    {"dynamic_argument_types", TestGroup::kCodegen,
+     &test_w16b_dynamic_argument_types},
+};
 void RegisterCodegenTests(TestRegistry& registry) {
     registry.add("W15", kW15Tests);
     registry.add("W16", kW16Tests);
     registry.add("W17", kW17Tests);
+    registry.add("W16b", kW16bTests);
 }
 void RegisterCoffTests(TestRegistry& registry) {
     registry.add("W16a", kW16aTests);

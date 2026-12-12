@@ -591,8 +591,11 @@ inline bool block_is_commented(const Program& program,
 inline std::uint16_t text_code_flags(const Program& program,
                                      const Stmt& stmt) noexcept {
     const auto& blobs = program.arena.blobs;
-    if (stmt.kind != StmtKind::TextCode || stmt.kids.count < 9 ||
-        stmt.kids.begin > blobs.size() ||
+    if (stmt.kind != StmtKind::TextCode) return 0;
+    // parse_e 识别的“无 6A 尾随调用注释”记录直接在 u16a 标记注释语义
+    // （原始 blob 无 6A flags 字段）。
+    if (stmt.u16a != 0) return stmt.u16a;
+    if (stmt.kids.count < 9 || stmt.kids.begin > blobs.size() ||
         stmt.kids.count > blobs.size() - stmt.kids.begin) {
         return 0;
     }

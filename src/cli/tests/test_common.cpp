@@ -811,7 +811,7 @@ Status test_txt_diag_source_location() {
 Status test_cli_version() {
     auto result = run_cli({"--version"});
     if (result.code != 0) return fail("--version exit code is not 0");
-    return expect_str(result.out, "ecxx 0.1.0\n", "--version output");
+    return expect_str(result.out, "ecxx 0.1.1\n", "--version output");
 }
 
 Status test_cli_unknown_command() {

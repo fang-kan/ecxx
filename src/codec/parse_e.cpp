@@ -1495,6 +1495,54 @@ private:
 
     // ---- 语句 ----
 
+    // ECL 模块/工程中 `调用 () ' 源码注释` 的注释可能序列化为紧跟调用
+    // 语句后的“无 6A 调用头拷贝”：
+    //   <idx u32> <lib u16=FFFE/FFFD> <flags u16=0> <u32 0>
+    //   <note_len u32> <GBK 注释[NUL]> 36 01
+    // 它没有 6A 语句操作码，属源码注释而非可执行语句（同文件其它表示：
+    // 调用头 note 内联、或 idx=0/lib=FFFF 的注释语句；ECL 对注释均不生成
+    // 代码）。只在前一条语句是同一 idx/lib 的 CallStmt 时识别，避免把任意
+    // 未知字节误判为注释。表示为 TextCode（u16a=0x0020）：codegen 跳过、
+    // emit_e 原样回写、t2e 输出为 `' ...` 注释行。
+    // 实例：HP_Socket.ec `_启动子程序` 段5@19（“在初始化代码执行完毕后
+    // 调用测试代码”），ECL 正常编译该模块。
+    bool parse_trailing_call_note(std::uint32_t position, const ast::Ref& call,
+                                  StmtId& out, std::uint32_t& next) {
+        if (position + 22 > code_.size()) return false;
+        if (load_u32(code_.data() + position) != call.tag) return false;
+        const std::uint16_t lib = load_u16(code_.data() + position + 4);
+        if (lib != call.lib || (lib != kLibUser && lib != kLibDll)) {
+            return false;
+        }
+        if (load_u16(code_.data() + position + 6) != 0) return false;
+        if (load_u32(code_.data() + position + 8) != 0) return false;
+        const std::uint32_t length = load_u32(code_.data() + position + 12);
+        if (length < 2 || length > 4096) return false;
+        const std::uint64_t end64 =
+            static_cast<std::uint64_t>(position) + 16 + length;
+        if (end64 + 2 > code_.size()) return false;
+        const std::size_t note_end = static_cast<std::size_t>(end64);
+        if (code_[note_end - 1] != 0) return false;
+        if (code_[note_end] != 0x36 || code_[note_end + 1] != 0x01) {
+            return false;
+        }
+        const auto content =
+            code_.subspan(static_cast<std::size_t>(position) + 16, length - 1);
+        auto utf8 = common::gbk_to_utf8(std::string_view(
+            reinterpret_cast<const char*>(content.data()), content.size()));
+        if (!utf8.ok()) return false;  // 非合法注释文本：留给 RawStmt 诊断
+        Stmt stmt;
+        stmt.kind = StmtKind::TextCode;
+        stmt.offset = position;
+        stmt.u16a = 0x0020;  // 源码注释，codegen/伪装代码扫描跳过
+        stmt.text = intern(utf8.value());
+        stmt.kids = builder_.add_blob(
+            code_.subspan(position, note_end + 2 - position));
+        out = builder_.add_stmt(stmt);
+        next = static_cast<std::uint32_t>(note_end + 2);
+        return true;
+    }
+
     bool parse_body(std::uint32_t position, const Stop* stops,
                     std::size_t stop_count, std::vector<StmtId>& out,
                     std::uint32_t& next, int& term) {
@@ -1514,6 +1562,20 @@ private:
             StmtId stmt = 0;
             std::uint32_t q = p;
             if (parse_stmt(p, stmt, q)) {
+                const ast::Stmt* built = ast::stmt_at(program_, stmt);
+                if (built != nullptr &&
+                    built->kind == StmtKind::CallStmt && built->ref != 0) {
+                    const ast::Ref* call = ast::ref_at(program_, built->ref);
+                    StmtId note = 0;
+                    std::uint32_t note_end = q;
+                    if (call != nullptr &&
+                        parse_trailing_call_note(q, *call, note, note_end)) {
+                        out.push_back(stmt);
+                        out.push_back(note);
+                        p = note_end;
+                        continue;
+                    }
+                }
                 out.push_back(stmt);
                 p = q;
                 continue;

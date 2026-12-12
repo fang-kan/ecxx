@@ -3019,6 +3019,85 @@ Status test_b98_compact_inert_tail() {
     return {};
 }
 
+// 2026-12-12：`调用 () ' 源码注释` 的注释在 .ec/.e 中可能序列化为紧跟在
+// 调用语句后的「无 6A 调用头拷贝」：
+//   <idx u32> <lib u16=FFFE> <flags u16=0> <u32 0> <note_len u32>
+//   <GBK note[NUL]> 36 01
+// 它没有 6A 语句操作码，属源码注释（ECL 不生成代码）；parse_e 必须识别为
+// TextCode（flags=0x0020），codegen 跳过、emit_e 逐字节回写。实例：
+// HPSocket For E `_启动子程序` 段 5@19（“在初始化代码执行完毕后调用测试代码”）。
+Status test_trailing_call_note() {
+    const std::vector<std::uint8_t> bytes = {
+        // 调用 0x04010002（lib=0xFFFE），无 note。
+        0x6A, 0x02, 0x00, 0x01, 0x04, 0xFE, 0xFF, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x01,
+        // 尾随注释记录：同一 idx/lib，无 6A；note="test note"。
+        0x02, 0x00, 0x01, 0x04, 0xFE, 0xFF, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00,
+        0x74, 0x65, 0x73, 0x74, 0x20, 0x6E, 0x6F, 0x74, 0x65, 0x00,
+        0x36, 0x01,
+        // 返回 ()。
+        0x6A, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x01};
+
+    model::ProgramSegment model;
+    model::SupportLib library;
+    library.short_name = "krnln";
+    model.support_libs.push_back(library);
+    model::Assembly assembly;
+    assembly.tag = 0x09010000u;
+    assembly.name = "程序集1";
+    model.assemblies.push_back(assembly);
+    model::Method source;
+    source.tag = 0x04010001u;
+    source.owner = assembly.tag;
+    source.name = "_启动子程序";
+    source.sections.data[5] = bytes;
+    model.methods.push_back(source);
+
+    auto parsed = codec::parse_e(model, nullptr);
+    if (!parsed.ok()) return parsed.status();
+    if (parsed.value().methods.empty()) {
+        return fail("trailing_call_note: parse_e 未产出方法");
+    }
+    const ast::Program& program = parsed.value();
+    const ast::Stmt* body = ast::stmt_at(program, program.methods[0].body);
+    if (body == nullptr || body->kids.count != 3) {
+        return fail("trailing_call_note: 方法体语句数不是 3");
+    }
+    const auto child = [&](std::uint32_t i) {
+        return ast::stmt_at(program,
+                            program.arena.stmt_children[body->kids.begin + i]);
+    };
+    const ast::Stmt* call = child(0);
+    const ast::Stmt* note = child(1);
+    const ast::Stmt* ret = child(2);
+    if (call == nullptr || call->kind != ast::StmtKind::CallStmt ||
+        call->offset != 0) {
+        return fail("trailing_call_note: 首条不是调用语句");
+    }
+    if (note == nullptr || note->kind != ast::StmtKind::TextCode ||
+        note->offset != 19 || note->kids.count != 28) {
+        return fail("trailing_call_note: 尾随注释未识别为 TextCode");
+    }
+    if (ast::text_code_flags(program, *note) != 0x0020u) {
+        return fail("trailing_call_note: 注释行 flags 不是 0x0020");
+    }
+    if (ast::string_at(program, note->text) != "test note") {
+        return fail("trailing_call_note: 注释文本不符");
+    }
+    if (ret == nullptr || ret->kind != ast::StmtKind::Return ||
+        ret->offset != 47) {
+        return fail("trailing_call_note: 返回语句偏移不符");
+    }
+    auto emitted = codec::emit_method_code(program, program.methods[0]);
+    if (!emitted.ok()) return emitted.status();
+    if (emitted.value().seg5 != bytes) {
+        return fail("trailing_call_note: parse_e → emit_e 未逐字节回环");
+    }
+    return {};
+}
+
 // B98-R7 B：模块方法 0x042271BB 段 5@3037 的赋值，左值
 // `局部数组X[自由函数(a,b)]`。段 2 只登记 21 位置、段 3 未登记成员写法，
 // 且基为数组变量 → 必须解析为 Index(IndexKind::Call)，而非 ChainMember 调用。
@@ -4096,6 +4175,8 @@ constexpr TestCase kW12Tests[] = {
     // B98-R7：真实模块工程的两处段 5 解码缺口（紧凑赋值尾部 / 数组下标调用左值）。
     {"b98_compact_inert_tail", TestGroup::kEmit,
      &test_b98_compact_inert_tail},
+    // 2026-12-12：无 6A 的尾随调用注释记录 → TextCode(0x20)，不生成代码。
+    {"trailing_call_note", TestGroup::kEmit, &test_trailing_call_note},
     {"b98_index_call_lvalue", TestGroup::kEmit,
      &test_b98_index_call_lvalue},
     // B136：无维数“数组”参数 + `3A 21` 链基必须解析为 Index(Call)；

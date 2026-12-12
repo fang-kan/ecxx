@@ -943,6 +943,16 @@ const libmeta::LibraryInfo* library_metadata_for_ref(Context& ctx,
 ReleaseTrim classify_release_trim(Context& ctx, const ast::Ref& ref);
 VariableAddressKind variable_address_command(Context& ctx,
                                              const ast::Ref& ref);
+// 第三方/模块库「盒式对象」返回（元素/组件/枚举之外）：裸 ret_type 是
+// 类型表下标+1，ECL 只在 eax 取 4B 不透明对象块指针，按 Int 建模。
+// 仅 high >= 2 且尚未 supported 时生效；供 resolve_library_command 与
+// 自测直接调用。
+void apply_boxed_object_return(CommandReturn& returns,
+                               const libmeta::LibraryInfo& library,
+                               std::uint32_t high);
+// 动态库命令实参白名单（12B MDATA 共用编组）：标量/文本/字节集/通用型/
+// 语句型/日期型/本库类型。
+bool dynamic_argument_type_supported(std::uint32_t declared_type);
 common::Result<ResolvedCommand> resolve_library_command(
     Context& ctx, const ast::Ref& ref);
 ValueType method_return_type(const ast::Method& method);

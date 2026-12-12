@@ -12,7 +12,7 @@
 namespace ecxx::cli {
 
 inline constexpr std::string_view kProgramName = "ecxx";
-inline constexpr std::string_view kVersion = "0.1.0";
+inline constexpr std::string_view kVersion = "0.1.1";
 
 // args 为不含程序名的 UTF-8 参数。
 // startup 用于 --self-test 的启动耗时基准；默认从调用时刻算起。

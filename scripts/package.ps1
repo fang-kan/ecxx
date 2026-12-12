@@ -4,7 +4,7 @@
 # 详细说明并入 `ecxx --help`；AGENTS.md/CLAUDE.md 是给 AI/自动化的入口
 # 说明（同内容，与 exe 同目录），源模板为 scripts/agent-entry.md。
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
-#        [-OutDir dist] [-Version 0.1.0]
+#        [-OutDir dist] [-Version 0.1.1]
 param(
     [string]$OutDir = "dist",
     [string]$Version = "",
@@ -28,7 +28,7 @@ if (-not $Version) {
     $raw = (& $exe --version) -join " "
     $Version = ($raw -replace '^\s*ecxx\s+', '').Trim()
 }
-if (-not $Version) { $Version = "0.1.0" }
+if (-not $Version) { $Version = "0.1.1" }
 
 $suffix = if ($Slim) { "-slim" } else { "" }
 $name = "ecxx-$Version-win32$suffix"
