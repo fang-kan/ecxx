@@ -1685,6 +1685,161 @@ Status w6b_find_type_tag(const std::string& path, std::string_view wanted,
                 std::string(wanted));
 }
 
+// 模块导入声明标记：t2e 消费者产物里，模块公开类型必须带 0x2、模块公开
+// 全局必须带 0x200（IDE 据此区分模块导入与工程自身声明；黄金 test3.e
+// 69/69 类型 flag=0x2、5/5 全局 flags=0x200）。工程自身声明不得被误标。
+Status test_w6b_module_decl_import_flags() {
+    const std::string directory = unique_w16a_directory();
+    if (directory.empty()) {
+        return fail("w6b_module_decl_import_flags: 临时目录失败");
+    }
+    const std::string module_project = common::path_join(directory, "modsrc");
+    const std::string module_ec = common::path_join(directory, "mod.ec");
+    Status status = w6b_write_module_project(module_project);
+    if (status.ok()) {
+        const CliResult t2e = run_cli({"t2e", module_project, module_ec});
+        if (t2e.code != 0) {
+            status = fail("w6b_module_decl_import_flags: 模块 t2e 失败: " +
+                          t2e.err);
+        }
+    }
+    const std::string consumer_project = common::path_join(directory, "cons");
+    if (status.ok()) {
+        status = w13b_write_project(
+            consumer_project,
+            {{"配置.config.json",
+              "{\n"
+              "    \"程序类型\": 1,\n"
+              "    \"名称\": \"consflags\",\n"
+              "    \"作者\": \"\",\n"
+              "    \"描述\": \"W6b module decl import flags\",\n"
+              "    \"版本\": {\"主版本\": 0, \"次版本\": 1},\n"
+              "    \"支持库\": [\"krnln\"],\n"
+              "    \"模块\": [\"mod.ec\"]\n"
+              "}"},
+             {"代码/main.static.e.txt",
+              ".版本 2\n"
+              ".支持库 krnln\n"
+              ".程序集 main\n"
+              ".子程序 _启动子程序, 整数型\n"
+              "    返回 (0)\n"},
+             {"自定义类型.e.txt",
+              ".版本 2\n"
+              "\n"
+              ".数据类型 本地类型, 公开\n"
+              ".成员 a, 整数型\n"},
+             {"全局变量.e.txt",
+              ".版本 2\n"
+              "\n"
+              ".全局变量 本地全局, 整数型, 公开\n"}});
+    }
+    if (status.ok()) {
+        auto copied = common::read_all(module_ec);
+        if (!copied.ok()) {
+            status = copied.status();
+        } else {
+            status = common::write_all(
+                common::path_join(consumer_project, "mod.ec"),
+                std::span<const std::uint8_t>(copied.value()));
+        }
+    }
+    const std::string consumer_e = common::path_join(directory, "cons.e");
+    if (status.ok()) {
+        const CliResult t2e = run_cli({"t2e", consumer_project, consumer_e});
+        if (t2e.code != 0) {
+            status = fail("w6b_module_decl_import_flags: 消费工程 t2e 失败: " +
+                          t2e.err);
+        }
+    }
+    const auto named = [](const common::json::Value& root,
+                          std::string_view key,
+                          std::string_view name) -> const common::json::Value* {
+        const common::json::Value* array = root.find(key);
+        if (array == nullptr || !array->is_array()) return nullptr;
+        for (const common::json::Value& item : array->items()) {
+            const common::json::Value* item_name = item.find("name");
+            if (item_name != nullptr &&
+                item_name->as_string() == name) {
+                return &item;
+            }
+        }
+        return nullptr;
+    };
+    const auto flags_of = [](const common::json::Value* item,
+                             std::string_view key) -> std::uint32_t {
+        if (item == nullptr) return 0;
+        const common::json::Value* flags = item->find(key);
+        return flags == nullptr
+                   ? 0
+                   : static_cast<std::uint32_t>(flags->as_int64(0));
+    };
+    if (status.ok()) {
+        const CliResult info = run_cli({"ec-info", consumer_e, "--types",
+                                        "--limit", "all", "--json"});
+        if (info.code != 0) {
+            status = fail("w6b_module_decl_import_flags: --types rc=" +
+                          std::to_string(info.code) + " err=" + info.err);
+        } else {
+            auto parsed = common::json::parse(info.out);
+            if (!parsed.ok()) {
+                status = fail("w6b_module_decl_import_flags: --types JSON: " +
+                              parsed.status().to_string());
+            } else {
+                const common::json::Value& root = parsed.value();
+                const std::uint32_t module_flag =
+                    flags_of(named(root, "types", "点"), "flag");
+                if ((module_flag & 0x2u) == 0) {
+                    status = fail(
+                        "w6b_module_decl_import_flags: 模块类型 flag=" +
+                        w12_hex(module_flag) + "（期望含 0x2）");
+                } else {
+                    const std::uint32_t local_flag =
+                        flags_of(named(root, "types", "本地类型"), "flag");
+                    if ((local_flag & 0x2u) != 0) {
+                        status = fail(
+                            "w6b_module_decl_import_flags: 工程类型被误标 "
+                            "flag=" + w12_hex(local_flag));
+                    }
+                }
+            }
+        }
+    }
+    if (status.ok()) {
+        const CliResult info = run_cli({"ec-info", consumer_e, "--globals",
+                                        "--limit", "all", "--json"});
+        if (info.code != 0) {
+            status = fail("w6b_module_decl_import_flags: --globals rc=" +
+                          std::to_string(info.code) + " err=" + info.err);
+        } else {
+            auto parsed = common::json::parse(info.out);
+            if (!parsed.ok()) {
+                status = fail(
+                    "w6b_module_decl_import_flags: --globals JSON: " +
+                    parsed.status().to_string());
+            } else {
+                const common::json::Value& root = parsed.value();
+                const std::uint32_t module_flags =
+                    flags_of(named(root, "globals", "模块全局"), "flags");
+                if ((module_flags & 0x200u) == 0) {
+                    status = fail(
+                        "w6b_module_decl_import_flags: 模块全局 flags=" +
+                        w12_hex(module_flags) + "（期望含 0x200）");
+                } else {
+                    const std::uint32_t local_flags =
+                        flags_of(named(root, "globals", "本地全局"), "flags");
+                    if ((local_flags & 0x200u) != 0) {
+                        status = fail(
+                            "w6b_module_decl_import_flags: 工程全局被误标 "
+                            "flags=" + w12_hex(local_flags));
+                    }
+                }
+            }
+        }
+    }
+    remove_directory_tree(directory);
+    return status;
+}
+
 Status test_w6b_module_type_remap() {
     const std::string directory = unique_w16a_directory();
     if (directory.empty()) {

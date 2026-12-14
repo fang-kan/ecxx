@@ -61,6 +61,7 @@ Status test_w43_module_private_library_runtime();
 Status test_w6b_module_class();
 Status test_w6b_module_class_e();
 Status test_w6b_module_type_remap();
+Status test_w6b_module_decl_import_flags();
 Status test_w6b_module_window();
 Status test_w6b_module_window_roundtrip();
 Status test_w6b_module_window_event();
@@ -2213,6 +2214,10 @@ constexpr TestCase kW18Tests[] = {
     {"w6b_module_class_e", TestGroup::kCodegen, &test_w6b_module_class_e, true},
     {"w6b_module_type_remap", TestGroup::kCodegen,
      &test_w6b_module_type_remap, true},
+    // 模块导入声明标记：t2e 消费者产物中模块类型 flag&0x2、全局
+    // flags&0x200，工程自身声明不被误标。
+    {"w6b_module_decl_import_flags", TestGroup::kCodegen,
+     &test_w6b_module_decl_import_flags},
     {"w6b_module_window", TestGroup::kCodegen, &test_w6b_module_window, true},
     {"w6b_module_window_roundtrip", TestGroup::kCodegen,
      &test_w6b_module_window_roundtrip, true},

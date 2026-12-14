@@ -2395,14 +2395,40 @@ int build_txt_container(CommandContext& context, std::string_view project_dir_ar
     // 自身声明。严格回环 / `.ec` 模式不走 module_decl_output，不受影响。
     if (module_decl_output) {
         std::unordered_set<std::uint32_t> imported_dlls;
+        std::unordered_set<std::uint32_t> imported_types;
+        std::unordered_set<std::uint32_t> imported_globals;
         for (const bind::ModuleDeclarationSymbols& symbols :
              module_import.module_declarations) {
             imported_dlls.insert(symbols.dlls.begin(), symbols.dlls.end());
+            imported_types.insert(symbols.types.begin(), symbols.types.end());
+            imported_globals.insert(symbols.globals.begin(),
+                                    symbols.globals.end());
         }
         if (!imported_dlls.empty()) {
             for (ast::DllDecl& dll : program.dlls) {
                 if (imported_dlls.find(dll.tag) != imported_dlls.end()) {
                     dll.flag |= model::kDllImportFlag;
+                }
+            }
+        }
+        // 类型 0x2 / 全局 0x200：与 DLL 同理，IDE 依据标记位区分模块导入
+        // 与工程自身声明（黄金 test3.e：模块类型 69/69 flag=0x2、全局
+        // 5/5 flags=0x200）。置 0 会让 IDE 工程树把它们列成工程声明。
+        if (!imported_types.empty()) {
+            for (ast::TypeDecl& type : program.types) {
+                if (imported_types.find(type.tag) != imported_types.end()) {
+                    type.flag |= model::kTypeImportFlag;
+                }
+            }
+        }
+        if (!imported_globals.empty()) {
+            for (std::size_t index = program.globals.begin;
+                 index < static_cast<std::size_t>(program.globals.end()) &&
+                 index < program.vars.size();
+                 ++index) {
+                ast::VarDecl& var = program.vars[index];
+                if (imported_globals.find(var.tag) != imported_globals.end()) {
+                    var.flags |= model::kGlobalImportFlag;
                 }
             }
         }

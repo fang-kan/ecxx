@@ -24,6 +24,11 @@ namespace ecxx::model {
 
 inline constexpr std::uint32_t kMethodPublicAttr = 0x8;
 inline constexpr std::uint32_t kTypePublicFlag = 0x1;
+// IDE 消费者 `.e` 中模块导入类型的标记位：黄金样本 test3.e 的 69 个模块
+// 类型全部 flag=0x2（`src/text/tagmap_apply.cpp` 注释：“类型 marker
+// 0x1 公开 / 0x2 模块导入”）。t2e 写声明桩时必须带 0x2，否则 IDE 工程树
+// 把模块类型误显示为工程自身声明。
+inline constexpr std::uint32_t kTypeImportFlag = 0x2;
 inline constexpr std::uint16_t kConstantPublicFlag = 0x2;
 inline constexpr std::uint32_t kDllPublicFlag = 0x2;
 // B137：真实 IDE 消费者 `.e` 的 DLL 声明表中，由模块导入生成的声明桩带
