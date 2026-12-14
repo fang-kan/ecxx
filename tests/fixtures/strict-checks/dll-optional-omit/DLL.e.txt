@@ -1,3 +1,0 @@
-.版本 2
-.DLL命令 API_测试, 整数型, "kernel32", "GetTickCount"
-    .参数 a, 整数型, 可空

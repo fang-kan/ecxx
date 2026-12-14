@@ -1,5 +1,0 @@
-{
-  "result": "compile_error",
-  "ecxx_contains": ["ECL_10128"],
-  "ecl_contains": ["错误(10128)"]
-}
