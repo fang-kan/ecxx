@@ -4053,8 +4053,22 @@ Status test_w6b_module_window_event() {
                     "w6b_module_window_event: 真实模块 t2e 失败: " + t2e.err);
             }
         }
+        // 窗口滚动条.ec 的窗口名称为空（`.ec` 内部临时窗口）：按 t2e 口径
+        // 不写进消费者 `.e`（否则 IDE 工程树出现 `__ecmod*` 类、启动判定
+        // 误当工程窗口）。其 0x0A 事件由编译期从 `.ec` 条目扩展数据重新
+        // 导入并还原，因此这里断言产物 0 事件、check 导入期还原 2 条。
         if (real_status.ok()) {
-            real_status = w6b_expect_events(real_e, 2, "真实模块事件");
+            real_status = w6b_expect_events(real_e, 0, "真实模块无名窗口事件不写入");
+        }
+        if (real_status.ok()) {
+            const CliResult check = run_cli({"check", real_e});
+            if (check.code != 0 ||
+                (check.out + check.err).find("还原 2 条事件绑定") ==
+                    std::string::npos) {
+                real_status = fail(
+                    "w6b_module_window_event: 真实模块事件未在编译期还原: " +
+                    check.out + check.err);
+            }
         }
         if (status.ok() && !real_status.ok()) status = real_status;
     }
@@ -4467,9 +4481,21 @@ Status test_w6b_module_menu_event() {
                     "w6b_module_menu_event: 真实模块 t2e 失败: " + t2e.err);
             }
         }
-        // 该模块 1 个按钮事件 + 4 个菜单「被选择」事件中，菜单目标 4 条。
+        // 该模块窗口名称为空（`.ec` 内部临时窗口）：按 t2e 口径不写进
+        // 消费者 `.e`，因此产物 0 条菜单事件；编译期从 `.ec` 重新导入时
+        // 连同菜单事件一起还原（1 个按钮 + 4 个菜单「被选择」等共 10 条）。
         if (real_status.ok()) {
-            real_status = w6b_expect_menu_events(real_e, 4, "真实模块");
+            real_status = w6b_expect_menu_events(real_e, 0, "真实模块无名窗口");
+        }
+        if (real_status.ok()) {
+            const CliResult check = run_cli({"check", real_e});
+            if (check.code != 0 ||
+                (check.out + check.err).find("还原 10 条事件绑定") ==
+                    std::string::npos) {
+                real_status = fail(
+                    "w6b_module_menu_event: 真实模块菜单事件未在编译期还原: " +
+                    check.out + check.err);
+            }
         }
         if (status.ok() && !real_status.ok()) status = real_status;
     }

@@ -1614,15 +1614,14 @@ int build_txt_container(CommandContext& context, std::string_view project_dir_ar
     }
     stage_timer.mark("rewrite_unbound");
 
-    // 无名模块窗口（`.ec` 内部临时窗口）在工程已有自有窗口时不会写进
-    // 消费者 `.e`（避免被启动判定当成工程窗口自动显示，见下方窗口合并
-    // 的 `skip_unnamed_module_windows`）。这些窗口的 0x19 程序集/方法
-    // 也不能随声明裁剪保留：exe/check 重新导入模块时会按隐藏名复用这批
-    // 旧 TAG 的方法体、却不登记事件方法映射，窗口事件整段丢失（t2e 新
-    // `.e` 丢掉 `eportec` EPK 加载代码的根因）。从声明符号中剔除后，
-    // 它们和原始 ECL `.e` 一样由编译期从 `.ec` 重新导入。
-    if (module_decl_output && !project.window_set.windows.empty() &&
-        !module_import.module_declarations.empty()) {
+    // 无名模块窗口（`.ec` 内部临时窗口）永不写进消费者 `.e`（避免被
+    // 启动判定当成工程窗口自动显示、避免 IDE 工程树显示 `__ecmod*` 类，
+    // 见下方窗口合并的 `skip_unnamed_module_windows`）。这些窗口的 0x19
+    // 程序集/方法也不能随声明裁剪保留：exe/check 重新导入模块时会按隐藏名
+    // 复用这批旧 TAG 的方法体、却不登记事件方法映射，窗口事件整段丢失
+    // （t2e 新 `.e` 丢掉 `eportec` EPK 加载代码的根因）。从声明符号中
+    // 剔除后，它们和原始 ECL `.e` 一样由编译期从 `.ec` 重新导入。
+    if (module_decl_output && !module_import.module_declarations.empty()) {
         std::unordered_set<std::uint32_t> skipped_window_asm;
         for (const bind::ModuleWindowRecord& record : module_import.windows) {
             if (record.model.name.empty()) {
@@ -1913,11 +1912,15 @@ int build_txt_container(CommandContext& context, std::string_view project_dir_ar
     // exe 启动判定当成工程窗口并自动显示/阻塞。被跳过窗口的 0x0A 事件
     // 一并过滤。
     std::unordered_set<std::uint32_t> skipped_module_windows;
-    // 工程自身已有窗口时，模块无名窗口（`.ec` 内部临时窗口）不并入，
-    // 避免它被启动判定当成工程窗口自动显示；工程无窗口时保留（真实
-    // 模块事件还原依赖它）。
+    // 普通消费者 t2e（module_decl_output）中，无名模块窗口（`.ec` 内部
+    // 临时窗口）永不并入 `.e`：无论工程自身有没有窗口都跳过。否则它会
+    // 被启动判定当成工程窗口自动显示，也会让 IDE 工程树出现 `__ecmod*`
+    // 类。它们的 0x19 程序集/方法与 0x0A 事件已在上方从声明符号剔除，
+    // 编译期会从 `.ec` 重新导入；有名字的模块窗口仍按公开资源语义写入。
+    // 严格回环 / `.ec` / 声明模式（!module_decl_output）保持旧行为：
+    // 这些模式不裁剪模块符号，窗口与事件必须同源写出。
     const bool skip_unnamed_module_windows =
-        !project.window_set.windows.empty();
+        module_decl_output || !project.window_set.windows.empty();
     // S3 own：工程自有窗口是模块窗口追加前的前缀（ec txt 通路据此只统计
     // 消费者自己的 0x400 组件类型码）。
     const std::size_t project_own_window_count =
@@ -2382,6 +2385,26 @@ int build_txt_container(CommandContext& context, std::string_view project_dir_ar
             meta.faithful.groups = groups.bytes;
             context.err << options.label << ": groups=" << groups.groups
                         << " assemblies=" << groups.assemblies << "\n";
+        }
+    }
+
+    // 非严格 t2e：依赖模块导入的 DLL 声明桩需带 IDE 的“模块导入”标志
+    // （0x4）。prune 后 program.dlls 只剩工程自身 DLL + 保留的模块 DLL；
+    // 后者按 module_declarations 的 TAG 集合标记。IDE 依据 flag&0x4 区分
+    // 模块导入与工程自身 DLL 声明，写 0x0 会让 600+ 模块 DLL 显示为工程
+    // 自身声明。严格回环 / `.ec` 模式不走 module_decl_output，不受影响。
+    if (module_decl_output) {
+        std::unordered_set<std::uint32_t> imported_dlls;
+        for (const bind::ModuleDeclarationSymbols& symbols :
+             module_import.module_declarations) {
+            imported_dlls.insert(symbols.dlls.begin(), symbols.dlls.end());
+        }
+        if (!imported_dlls.empty()) {
+            for (ast::DllDecl& dll : program.dlls) {
+                if (imported_dlls.find(dll.tag) != imported_dlls.end()) {
+                    dll.flag |= model::kDllImportFlag;
+                }
+            }
         }
     }
 
