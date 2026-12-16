@@ -1261,6 +1261,41 @@ void emit_dll_unpack(Context& ctx, const std::vector<DllWireField>& fields,
     emit_dll_writeback_fields(ctx, fields);
 }
 
+// 解析数组字面量元素的有效字面量类别：普通字面量直接取 lit_kind；`#常量`
+// 元素（.e 的 Literal/Const 或 txt 的 RefExpr/Constant）取常量声明的
+// kind——ECL 实测数组字面量元素按常量值的类型参与类型检查。无法解析（非
+// 字面量/非常量引用）返回 false，调用方按不兼容处理。
+bool array_literal_element_kind(Context& ctx, const ast::Expr& element,
+                                ast::LitKind& kind) {
+    const ast::Ref* ref = ast::ref_at(ctx.program, element.ref);
+    const ast::LitKind literal_kind =
+        static_cast<ast::LitKind>(element.lit_kind);
+    const bool constant_ref =
+        (element.kind == ast::ExprKind::Literal &&
+         literal_kind == ast::LitKind::Const) ||
+        (element.kind == ast::ExprKind::RefExpr && ref != nullptr &&
+         ref->kind == ast::RefKind::Constant);
+    if (constant_ref) {
+        const ast::ConstDecl* decl =
+            ref != nullptr ? find_const_decl(ctx.program, ref->tag) : nullptr;
+        if (decl == nullptr) return false;
+        kind = decl->kind;
+        return true;
+    }
+    if (element.kind != ast::ExprKind::Literal) return false;
+    kind = literal_kind;
+    return true;
+}
+
+// W20c3b：数组字面量能否按形参元素类型发射。
+//   Text   只接受文本字面量/文本常量元素；
+//   Bool   只接受逻辑字面量/逻辑常量元素（ECL 实测逻辑型数组与数值型数组
+//          互不转换：`{真}` 传给整数型数组报 10044）；
+//   Binary 只接受内层 `{…}` 字节集字面量（元素均为数值/逻辑字面量）；
+//   其余（数值型）接受数值/日期字面量与常量（Double 向 Int/Bool 截断）。
+// `#常量` 元素按常量声明的 kind 参与判断（ECL 实测：数组字面量元素取常量
+// 值的类型，见 docs/reference/array-element-type-abi.md）。
+// 返回 false 表示元素确实不兼容，由调用方报明确的 element type mismatch。
 common::Result<bool> array_literal_matches(Context& ctx,
                                            const ast::Expr& expr,
                                            ValueType target) {
@@ -1276,24 +1311,6 @@ common::Result<bool> array_literal_matches(Context& ctx,
         if (element == nullptr) {
             return common::Status::failure(
                 "codegen: array literal element is missing");
-        }
-        if (target == ValueType::Text) {
-            if (element->kind != ast::ExprKind::Literal) return false;
-            const auto kind = static_cast<ast::LitKind>(element->lit_kind);
-            if (kind == ast::LitKind::Text || kind == ast::LitKind::Empty) {
-                continue;
-            }
-            if (kind == ast::LitKind::Const) {
-                const ast::Ref* ref = ast::ref_at(ctx.program, element->ref);
-                const ast::ConstDecl* decl =
-                    ref != nullptr
-                        ? find_const_decl(ctx.program, ref->tag)
-                        : nullptr;
-                if (decl != nullptr && decl->kind == ast::LitKind::Text) {
-                    continue;
-                }
-            }
-            return false;
         }
         if (target == ValueType::Binary) {
             if (element->kind != ast::ExprKind::Array) return false;
@@ -1320,12 +1337,25 @@ common::Result<bool> array_literal_matches(Context& ctx,
             }
             continue;
         }
-        if (element->kind != ast::ExprKind::Literal) return false;
-        const auto kind = static_cast<ast::LitKind>(element->lit_kind);
-        if (kind != ast::LitKind::Int && kind != ast::LitKind::Bool &&
-            kind != ast::LitKind::Double) {
+        ast::LitKind kind = ast::LitKind::Empty;
+        if (!array_literal_element_kind(ctx, *element, kind)) return false;
+        if (target == ValueType::Text) {
+            if (kind == ast::LitKind::Text || kind == ast::LitKind::Empty) {
+                continue;
+            }
             return false;
         }
+        if (target == ValueType::Bool) {
+            if (kind == ast::LitKind::Bool) continue;
+            return false;
+        }
+        // 数值型形参（字节/短整数/整数/长整数/小数/双精度/日期）：接受数值
+        // 或日期元素；逻辑型/文本型数组不能转换到数值型数组（ECL 10044）。
+        if (kind == ast::LitKind::Int || kind == ast::LitKind::Double ||
+            kind == ast::LitKind::Date) {
+            continue;
+        }
+        return false;
     }
     return true;
 }
@@ -2295,13 +2325,23 @@ bool is_empty_literal(const Context& ctx, ast::ExprId id) {
 //   调用结果 `f()`    → 先物化 EDX:EAX 到 8B 临时，再压临时地址；
 //   省略 / 显式空值   → 清零 8B 临时，压临时地址（**不是**空指针）。
 // 后两种各需 8B 调用帧临时，计入 call_bytes（调用后随栈清理一起弹掉）。
-bool component_ref_arg_needs_temp(const Context& ctx, ast::Range args,
+// 窗口/控件/菜单对象引用（`f(窗口1)`）同样是 8B 组件槽：ECL 把
+// {obj=0x52…, unit=0x06…} 物化到调用方临时块后压其地址
+// （docs/reference/ref-window-param-abi.md，tmp/refabi_ecl.epk
+// code+0x1A..0x37）。对象表达式没有可写的 4B 变量槽，必须走临时块。
+bool component_ref_arg_needs_temp(Context& ctx, ast::Range args,
                                   std::uint32_t index) {
     if (index >= args.count) return true;
     const ast::ExprId id = ctx.program.arena.expr_children[args.begin + index];
     if (is_empty_literal(ctx, id)) return true;
     const ast::Expr* arg = ast::expr_at(ctx.program, id);
-    return arg != nullptr && arg->kind == ast::ExprKind::CallExpr;
+    if (arg == nullptr) return false;
+    if (arg->kind == ast::ExprKind::CallExpr) return true;
+    if (arg->kind == ast::ExprKind::RefExpr ||
+        arg->kind == ast::ExprKind::Member) {
+        return resolve_object_ref_expr(ctx, *arg, 0).ok();
+    }
+    return false;
 }
 
 // C38-1（4b）：EPK/模块文本形参的“左值直接传槽”判定。只认变量、成员与
@@ -3940,7 +3980,9 @@ common::Status emit_user_call_impl(
                     code.value() & ~0x20000000u;
                 if (actual != expected) {
                     return common::Status::failure(
-                        "codegen: ECL_10044: 组件参考形参类型不匹配（形参 " +
+                        "codegen: ECL_10044: 组件参考形参类型不匹配（方法 " +
+                        method_display_name(*target) + " 参数 " +
+                        std::to_string(i + 1) + "：形参 " +
                         tag_hex(expected) + "，实参 " + tag_hex(actual) +
                         "）");
                 }
@@ -3954,6 +3996,30 @@ common::Status emit_user_call_impl(
                     mem(Reg::esp, component_store_off + 4), Reg::edx);
                 push_component_temp();
                 continue;
+            }
+            // 窗口/控件/菜单对象引用作组件型 `参考` 实参：ECL 在调用方
+            // 物化 8B 组件槽 {lo=窗口对象 TAG 0x52…, hi=自身/控件 TAG
+            // 0x06…/0x16…}，再压槽地址（docs/reference/
+            // ref-window-param-abi.md；tmp/refabi_ecl.epk code+0x1C..0x2F：
+            // `mov edx,unit; mov eax,obj; mov [ebp-8],eax; mov [ebp-4],edx;
+            // lea eax,[ebp-8]; push eax`）。对象表达式不是变量，不能像
+            // 普通左值那样直接取槽地址；临时块已由预扫描按
+            // component_ref_arg_needs_temp 预留（temp spill 区 / 调用帧）。
+            if (arg != nullptr &&
+                (arg->kind == ast::ExprKind::RefExpr ||
+                 arg->kind == ast::ExprKind::Member)) {
+                auto object = resolve_object_ref_expr(ctx, *arg, 0);
+                if (object.ok()) {
+                    const ObjectRefInfo& info = object.value();
+                    ctx.emitter.lea_r32_mem(
+                        Reg::edx, mem(Reg::esp, component_store_off));
+                    ctx.emitter.mov_mem_imm32(mem(Reg::edx),
+                                              info.window_tag);
+                    ctx.emitter.mov_mem_imm32(mem(Reg::edx, 4),
+                                              info.unit_tag);
+                    push_component_temp();
+                    continue;
+                }
             }
             if (auto status = emit_lvalue_address(ctx, id, Reg::eax);
                 !status.ok()) {

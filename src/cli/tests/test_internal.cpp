@@ -392,6 +392,23 @@ asm(
     "popl %esi\n"
     "popl %ebx\n"
     "ret\n"
+    ".globl _ecxx_jit_invoke_i64_ll3\n"
+    "_ecxx_jit_invoke_i64_ll3:\n"
+    "pushl %ebx\n"
+    "pushl %esi\n"
+    "pushl %edi\n"
+    "pushl 40(%esp)\n"
+    "pushl 40(%esp)\n"
+    "pushl 40(%esp)\n"
+    "pushl 40(%esp)\n"
+    "pushl 40(%esp)\n"
+    "pushl 40(%esp)\n"
+    "call *40(%esp)\n"
+    "addl $24, %esp\n"
+    "popl %edi\n"
+    "popl %esi\n"
+    "popl %ebx\n"
+    "ret\n"
     ".globl _ecxx_jit_invoke3i\n"
     "_ecxx_jit_invoke3i:\n"
     "pushl %ebx\n"
@@ -447,6 +464,11 @@ extern "C" int ecxx_jit_invoke_ll3(void* fn, long long a, long long b,
                                    long long c) {
     return reinterpret_cast<int (*)(long long, long long, long long)>(fn)(a, b,
                                                                           c);
+}
+extern "C" std::int64_t ecxx_jit_invoke_i64_ll3(void* fn, long long a,
+                                                 long long b, long long c) {
+    return reinterpret_cast<std::int64_t (*)(long long, long long, long long)>(
+        fn)(a, b, c);
 }
 extern "C" void ecxx_jit_invoke_closure(void* fn, void* env,
                                         std::uint32_t out[3]) {

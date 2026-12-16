@@ -327,10 +327,69 @@ ast::Program build_declaration_program(
         decl.methods.push_back(copy);
     }
 
-    // 公开结构类型（flag&1）。
+    // 导出类型闭包（ECL `-p` 声明 `.ec` 口径，2026-12-16）：导出方法的
+    // 形参/返回类型引用的自定义数据类型（0x41 空间，含数组位 0x20000000）
+    // 都进入声明并置 flag=0x1；沿类型成员（TypeDecl.members 的 VarDecl.type）
+    // 做传递闭包。显式 `公开` 类型（原 flag&1）仍作为根。0x49 类程序集
+    // 类型不导出（公开签名引用 0x49 由 check_public_class_signatures 先行
+    // 10150 拒绝）。ECL 证据：`main_fix.e` 的 4 个 flag=0x0 类型
+    // 0x4106C770..0x4106C773 因导出方法形参引用（0x4106C773 成员再引用
+    // 770/771/772）全部进入 `bak.ec` 且 flag=0x1。
+    std::unordered_map<std::uint32_t, const ast::TypeDecl*> type_by_tag;
+    type_by_tag.reserve(program.types.size() * 2 + 1);
+    for (const ast::TypeDecl& type : program.types) {
+        type_by_tag.emplace(type.tag, &type);
+    }
+    std::unordered_set<std::uint32_t> exported_types;
+    std::vector<std::uint32_t> type_work;
+    const auto add_exported_type = [&](std::uint32_t type_code) {
+        const std::uint32_t clean = type_code & ~0x20000000u;
+        if (!is_user_type_code(clean)) return;
+        if (type_by_tag.find(clean) == type_by_tag.end()) return;
+        if (exported_types.insert(clean).second) type_work.push_back(clean);
+    };
+    // 根：导出方法的形参/返回类型（与上面的方法筛选同口径）。
+    for (const ast::Method& method : program.methods) {
+        if (is_imported(method.tag)) continue;
+        if (!model::method_is_public(method.attr)) continue;
+        if (owner_is_class_assembly(program, method.owner)) continue;
+        add_exported_type(method.ret_type);
+        if (method.params.count == 0 ||
+            static_cast<std::uint64_t>(method.params.begin) +
+                    method.params.count >
+                program.vars.size()) {
+            continue;
+        }
+        for (std::uint32_t i = 0; i < method.params.count; ++i) {
+            add_exported_type(program.vars[method.params.begin + i].type);
+        }
+    }
+    // 根：显式公开类型（原 flag&1）。
     for (const ast::TypeDecl& type : program.types) {
         if (!model::type_is_public(type.flag)) continue;
+        add_exported_type(type.tag);
+    }
+    // 传递闭包：类型成员类型（含数组位）引用到的类型。
+    for (std::size_t at = 0; at < type_work.size(); ++at) {
+        const auto found = type_by_tag.find(type_work[at]);
+        if (found == type_by_tag.end()) continue;
+        const ast::TypeDecl& type = *found->second;
+        if (type.members.count == 0 ||
+            static_cast<std::uint64_t>(type.members.begin) +
+                    type.members.count >
+                program.vars.size()) {
+            continue;
+        }
+        for (std::uint32_t i = 0; i < type.members.count; ++i) {
+            add_exported_type(program.vars[type.members.begin + i].type);
+        }
+    }
+    // 按 program.types 原序复制（ECL 声明类型按 TAG 升序，与源顺序一致），
+    // 保留原 tag/name/备注/成员，只把 flag 的公开位置 1。
+    for (const ast::TypeDecl& type : program.types) {
+        if (exported_types.find(type.tag) == exported_types.end()) continue;
         ast::TypeDecl copy = type;
+        copy.flag |= model::kTypePublicFlag;
         copy.members = append_vars(decl, program, type.members);
         decl.types.push_back(copy);
     }

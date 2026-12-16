@@ -137,6 +137,9 @@ Status test_w52_epk_dispatch_default_off();
 Status test_w53_epk_mcalllib_import_split();
 Status test_w53_epk_export_own_only();
 Status test_w53_epk_declaration_libraries();
+Status test_epk_decl_export_signature_types();
+Status test_epk_dynamic_library_description();
+Status test_epk_dynamic_library_no_static_lib();
 Status test_w53_epk_krnln_table_object();
 Status test_w53_epk_dispatch_krnln_runtime();
 Status test_w54_epk_array_param_external_frame();
@@ -342,6 +345,7 @@ Status test_w20d_factorial();
 Status test_w20d_chain_double();
 Status test_w20d_empty_counter();
 Status test_w20d_array_literal_arg();
+Status test_codegen_array_element_type_compat();
 Status test_w20d_subptr();
 Status test_w39_insert_member_run();
 Status test_w39_insert_member_bounds();
@@ -2390,6 +2394,15 @@ constexpr TestCase kW18Tests[] = {
      &test_w53_epk_export_own_only},
     {"w53_epk_declaration_libraries", TestGroup::kCodegen,
      &test_w53_epk_declaration_libraries},
+    // EPK 声明 `.ec` 导出方法签名引用的自定义类型（含成员闭包，flag=0x1）
+    // 与成员引用的支持库；公开类不进入声明。
+    {"epk_decl_export_signature_types", TestGroup::kCodegen,
+     &test_epk_decl_export_signature_types},
+    // EPK 库描述表包含动态库（仅 .fne）且 MCallLibCmd 下标一致。
+    {"epk_dynamic_library_description", TestGroup::kCodegen,
+     &test_epk_dynamic_library_description},
+    {"epk_dynamic_library_no_static_lib", TestGroup::kCodegen,
+     &test_epk_dynamic_library_no_static_lib},
     // W53/G3-B：krnln 运行期命令表 OBJ + help+0x0c 派发端到端。
     {"w53_epk_krnln_table_object", TestGroup::kCodegen,
      &test_w53_epk_krnln_table_object},
@@ -3104,6 +3117,8 @@ Status test_batch1_bare_control_receiver();
 // DLL 小数型、CallExpr 左值 ECL 10051。
 Status test_batchA_egrid_struct_return();
 Status test_batchA_window_ref_generic_param();
+Status test_ref_window_param_abi();
+Status test_select_window_object();
 Status test_batchA_menu_field_property();
 Status test_batchA_dll_float();
 Status test_batchA_call_expr_lvalue_10051();
@@ -3149,6 +3164,8 @@ Status test_cretc_chain_receiver_e_bind_diagnostic();
 // 尾声清理必须整对保存/恢复 EDX:EAX（组件/Long 返回 + 类/结构局部）。
 Status test_cretb_component_return_epilogue_cleanup_jit();
 Status test_cretb_long_return_epilogue_cleanup_jit();
+// 变长内联 `＋` 链含长整数型操作数（ECL x87 double 语义）。
+Status test_codegen_long_inline_add();
 // B-array-from-struct-member：标量声明成员按运行期数组块赋值/读取。
 Status test_b_array_from_struct_member_jit();
 // 常量静态块按 TAG 去重；不同 TAG 即使值相同也不合并。
@@ -3882,6 +3899,10 @@ constexpr TestCase kW20DTests[] = {
      true},
     {"w20d_array_literal_arg", TestGroup::kCodegen,
      &test_w20d_array_literal_arg, true},
+    // 数组字面量 `#常量` 元素按常量声明类型参与检查；数值/日期可转换，
+    // 文本/逻辑与数值互不转换（ECL 10044）。
+    {"array_element_type_compat", TestGroup::kCodegen,
+     &test_codegen_array_element_type_compat},
     {"w20d_subptr", TestGroup::kCodegen, &test_w20d_subptr, true},
     {"w39_insert_member", TestGroup::kCodegen,
      &test_w39_insert_member_run, true},
@@ -5013,6 +5034,10 @@ constexpr TestCase kW20C4Tests[] = {
      &test_batchA_egrid_struct_return},
     {"batchA_window_ref_generic_param", TestGroup::kCodegen,
      &test_batchA_window_ref_generic_param},
+    {"ref_window_param_abi", TestGroup::kCodegen,
+     &test_ref_window_param_abi},
+    {"select_window_object", TestGroup::kCodegen,
+     &test_select_window_object},
     {"batchA_menu_field_property", TestGroup::kCodegen,
      &test_batchA_menu_field_property},
     {"batchA_dll_float", TestGroup::kCodegen,
@@ -5086,6 +5111,9 @@ constexpr TestCase kW20C4Tests[] = {
      &test_cretb_component_return_epilogue_cleanup_jit},
     {"cretb_long_return_epilogue_cleanup_jit", TestGroup::kCodegen,
      &test_cretb_long_return_epilogue_cleanup_jit},
+    // 变长内联 `＋` 链含长整数型 8B 操作数（ECL x87 double 语义）。
+    {"long_inline_add", TestGroup::kCodegen,
+     &test_codegen_long_inline_add},
     {"b_array_from_struct_member_jit", TestGroup::kCodegen,
      &test_b_array_from_struct_member_jit},
     {"cretb_const_block_dedup_same_tag", TestGroup::kCodegen,

@@ -2,6 +2,9 @@
 // 批 51：自 src/cli/tests/test_codegen.cpp 纯移动拆分；测试名/注册顺序/full_only 不变。
 #include "cli/tests/test_internal.h"
 
+#include <cstring>
+#include <initializer_list>
+
 namespace ecxx::cli {
 namespace detail {
 
@@ -148,6 +151,264 @@ Status test_cretb_long_return_epilogue_cleanup_jit() {
     if (result != kExpected) {
         return fail("cretb_long_cleanup: 返回 " + std::to_string(result) +
                     " expected " + std::to_string(kExpected));
+    }
+    return {};
+}
+
+// 变长内联 `＋` 链含长整数型操作数（.ec 的 3+ 实参 CallExpr 形态）。
+// ECL 证据：Long 操作数经 `fild QWORD` 拓宽为 double、链式 `fadd QWORD`
+// 折叠、结果 `fistp QWORD`（向零截断）回收 EDX:EAX
+// （docs/reference/long-inline-add-abi.md）。JIT 用低 dword 进位与 >2^32
+// 的值验证完整 8B 结果；普通整数/双精度链回归。
+Status test_codegen_long_inline_add() {
+    if (sizeof(void*) != 4) return {};
+    constexpr std::uint32_t kLong = 0x80000401u;
+    constexpr std::uint32_t kDoubleType = 0x80000601u;
+    constexpr std::uint16_t kOpAdd = 19;
+
+    // ---- 3 个 Long 形参的 `＋` 链，返回 Long ----
+    {
+        constexpr std::uint32_t kA = 0x257A0001u;
+        constexpr std::uint32_t kB = 0x257A0002u;
+        constexpr std::uint32_t kC = 0x257A0003u;
+        ast::Program program;
+        ast::AstBuilder builder(program.arena);
+        program.libraries.push_back(builder.intern("krnln"));
+        program.vars.push_back(w50_param(builder, kA, kLong, "a"));
+        program.vars.push_back(w50_param(builder, kB, kLong, "b"));
+        program.vars.push_back(w50_param(builder, kC, kLong, "c"));
+        ast::Method method;
+        method.name = builder.intern("长整数加法链");
+        method.tag = 0x047A0001u;
+        method.ret_type = kLong;
+        method.params = ast::Range{0, 3};
+        method.body = w17_block(
+            builder,
+            {w17_return(
+                builder,
+                w17_core_call(builder, kOpAdd,
+                              {w17_variable(builder, kA),
+                               w17_variable(builder, kB),
+                               w17_variable(builder, kC)}))});
+        program.methods.push_back(method);
+
+        codegen::GeneratedMethod generated;
+        codegen::ProgramDataLayout layout;
+        if (auto status = w17_generate(program, generated, layout);
+            !status.ok()) {
+            return fail("codegen.long_inline_add: " + status.message());
+        }
+        const auto has_bytes = [&generated](
+                                   std::initializer_list<std::uint8_t> seq) {
+            return std::search(generated.code.begin(), generated.code.end(),
+                               seq.begin(), seq.end()) != generated.code.end();
+        };
+        // fild QWORD PTR [esp]（Long→double）、fadd QWORD PTR [esp]
+        // （链式折叠）、fistp QWORD PTR [esp+8]（double→Long 回收 8B）。
+        if (!has_bytes({0xDF, 0x2C, 0x24})) {
+            return fail(
+                "codegen.long_inline_add: 缺少 fild QWORD（Long 操作数拓宽）");
+        }
+        if (!has_bytes({0xDC, 0x04, 0x24})) {
+            return fail("codegen.long_inline_add: 缺少 fadd QWORD 链式折叠");
+        }
+        if (!has_bytes({0xDF, 0x7C, 0x24, 0x08})) {
+            return fail(
+                "codegen.long_inline_add: 缺少 fistp QWORD（EDX:EAX 回收）");
+        }
+        W17JitMemory memory;
+        if (auto status = w17_prepare(generated, layout, memory);
+            !status.ok()) {
+            return status;
+        }
+        struct Case {
+            long long a;
+            long long b;
+            long long c;
+            long long expected;
+        };
+        // 低 dword 进位（0x7FFFFFFF+1+5）、>2^32、负数。
+        const Case cases[] = {
+            {1, 2, 3, 6},
+            {2147483647LL, 1, 5, 2147483653LL},
+            {1000000000000LL, 234567890123LL, 1LL, 1234567890124LL},
+            {-5, -7, 3, -9},
+        };
+        for (const Case& item : cases) {
+            const long long actual = ecxx_jit_invoke_i64_ll3(
+                memory.code, item.a, item.b, item.c);
+            if (actual != item.expected) {
+                return fail("codegen.long_inline_add: " +
+                            std::to_string(item.a) + "＋" +
+                            std::to_string(item.b) + "＋" +
+                            std::to_string(item.c) + " 得到 " +
+                            std::to_string(actual) + " expected " +
+                            std::to_string(item.expected));
+            }
+        }
+    }
+
+    // ---- Long ＋ 整数字面量 ＋ Long（混合提升）----
+    {
+        constexpr std::uint32_t kA = 0x257A0011u;
+        constexpr std::uint32_t kC = 0x257A0012u;
+        ast::Program program;
+        ast::AstBuilder builder(program.arena);
+        program.libraries.push_back(builder.intern("krnln"));
+        program.vars.push_back(w50_param(builder, kA, kLong, "a"));
+        program.vars.push_back(w50_param(builder, kC, kLong, "c"));
+        ast::Method method;
+        method.name = builder.intern("混合整数加法链");
+        method.tag = 0x047A0011u;
+        method.ret_type = kLong;
+        method.params = ast::Range{0, 2};
+        method.body = w17_block(
+            builder,
+            {w17_return(builder,
+                        w17_core_call(builder, kOpAdd,
+                                      {w17_variable(builder, kA),
+                                       w17_int_literal(builder, 7),
+                                       w17_variable(builder, kC)}))});
+        program.methods.push_back(method);
+
+        codegen::GeneratedMethod generated;
+        codegen::ProgramDataLayout layout;
+        if (auto status = w17_generate(program, generated, layout);
+            !status.ok()) {
+            return fail("codegen.long_inline_add(mixed int): " +
+                        status.message());
+        }
+        W17JitMemory memory;
+        if (auto status = w17_prepare(generated, layout, memory);
+            !status.ok()) {
+            return status;
+        }
+        // 被调方两个 Long 形参占 [ebp+8]/[ebp+0x10]，第三个实参被忽略。
+        const long long actual =
+            ecxx_jit_invoke_i64_ll3(memory.code, 100LL, 200LL, 0LL);
+        if (actual != 307) {
+            return fail("codegen.long_inline_add(mixed int): 得到 " +
+                        std::to_string(actual) + " expected 307");
+        }
+    }
+
+    // ---- Long ＋ Double ＋ Long（提升为 double，向零截断回 Long）----
+    {
+        constexpr std::uint32_t kA = 0x257A0021u;
+        constexpr std::uint32_t kD = 0x257A0022u;
+        constexpr std::uint32_t kC = 0x257A0023u;
+        ast::Program program;
+        ast::AstBuilder builder(program.arena);
+        program.libraries.push_back(builder.intern("krnln"));
+        program.vars.push_back(w50_param(builder, kA, kLong, "a"));
+        program.vars.push_back(w50_param(builder, kD, kDoubleType, "d"));
+        program.vars.push_back(w50_param(builder, kC, kLong, "c"));
+        ast::Method method;
+        method.name = builder.intern("混合双精度加法链");
+        method.tag = 0x047A0021u;
+        method.ret_type = kLong;
+        method.params = ast::Range{0, 3};
+        method.body = w17_block(
+            builder,
+            {w17_return(
+                builder,
+                w17_core_call(builder, kOpAdd,
+                              {w17_variable(builder, kA),
+                               w17_variable(builder, kD),
+                               w17_variable(builder, kC)}))});
+        program.methods.push_back(method);
+
+        codegen::GeneratedMethod generated;
+        codegen::ProgramDataLayout layout;
+        if (auto status = w17_generate(program, generated, layout);
+            !status.ok()) {
+            return fail("codegen.long_inline_add(mixed double): " +
+                        status.message());
+        }
+        W17JitMemory memory;
+        if (auto status = w17_prepare(generated, layout, memory);
+            !status.ok()) {
+            return status;
+        }
+        std::uint64_t bits = 0;
+        const double value = 2.5;
+        std::memcpy(&bits, &value, sizeof(bits));
+        long long actual = ecxx_jit_invoke_i64_ll3(
+            memory.code, 1LL, static_cast<long long>(bits), 3LL);
+        if (actual != 6) {  // 1＋2.5＋3 = 6.5 → 6（向零截断）
+            return fail("codegen.long_inline_add(mixed double): 得到 " +
+                        std::to_string(actual) + " expected 6");
+        }
+        const double neg = -2.5;
+        std::memcpy(&bits, &neg, sizeof(bits));
+        actual = ecxx_jit_invoke_i64_ll3(
+            memory.code, -1LL, static_cast<long long>(bits), 0LL);
+        if (actual != -3) {  // -1＋(-2.5)＋0 = -3.5 → -3（向零截断）
+            return fail("codegen.long_inline_add(mixed double): 负值向零"
+                        "截断错误，得到 " +
+                        std::to_string(actual) + " expected -3");
+        }
+    }
+
+    // ---- 回归：纯整数 `＋` 链 ----
+    {
+        ast::Program program;
+        ast::AstBuilder builder(program.arena);
+        program.libraries.push_back(builder.intern("krnln"));
+        ast::Method method;
+        method.name = builder.intern("整数加法链");
+        method.tag = 0x047A0031u;
+        method.ret_type = 0x80000301u;  // 整数型
+        method.body = w17_block(
+            builder,
+            {w17_return(builder,
+                        w17_core_call(builder, kOpAdd,
+                                      {w17_int_literal(builder, 1),
+                                       w17_int_literal(builder, 2),
+                                       w17_int_literal(builder, 3)}))});
+        program.methods.push_back(method);
+        int result = 0;
+        if (auto status = w17_run_int(program, result); !status.ok()) {
+            return fail("codegen.long_inline_add(int): " + status.message());
+        }
+        if (result != 6) {
+            return fail("codegen.long_inline_add(int): 得到 " +
+                        std::to_string(result) + " expected 6");
+        }
+    }
+
+    // ---- 回归：纯双精度 `＋` 链 ----
+    {
+        ast::Program program;
+        ast::AstBuilder builder(program.arena);
+        program.libraries.push_back(builder.intern("krnln"));
+        ast::Method method;
+        method.name = builder.intern("双精度加法链");
+        method.tag = 0x047A0041u;
+        method.ret_type = kDoubleType;
+        method.body = w17_block(
+            builder,
+            {w17_return(builder,
+                        w17_core_call(builder, kOpAdd,
+                                      {w17_double_literal(builder, 1.5),
+                                       w17_double_literal(builder, 2.5),
+                                       w17_double_literal(builder, 3.5)}))});
+        program.methods.push_back(method);
+        codegen::GeneratedMethod generated;
+        codegen::ProgramDataLayout layout;
+        if (auto status = w17_generate(program, generated, layout);
+            !status.ok()) {
+            return fail("codegen.long_inline_add(double): " +
+                        status.message());
+        }
+        W17JitMemory memory;
+        if (auto status = w17_prepare(generated, layout, memory);
+            !status.ok()) {
+            return status;
+        }
+        if (ecxx_jit_invoke_d(memory.code) != 7.5) {
+            return fail("codegen.long_inline_add(double): 双精度加法链错误");
+        }
     }
     return {};
 }

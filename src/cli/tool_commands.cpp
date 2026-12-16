@@ -1340,12 +1340,15 @@ int build_link_image_for_cli(CommandContext& context, const std::string& input,
         }
     }
 
-    // 模板路径只接受静态库描述；动态库名仍进入 LinkImage 库描述串。
-    std::vector<codegen::StaticLibraryInfo> static_only;
-    static_only.reserve(static_libraries.libraries.size());
+    // typeinfos 只食用静态库描述（与 exe 通路的 static_only_libraries 同
+    // 口径）：动态库类型由运行期 .fne 提供。LinkImage 库描述串必须包含
+    // 动态库（EPK 的 MCallLibCmd 按描述表下标寻址，运行期加载 .fne），
+    // 因此 `image_options.libraries` 使用完整 static_libraries.libraries。
+    std::vector<codegen::StaticLibraryInfo> static_typeinfo_libraries;
+    static_typeinfo_libraries.reserve(static_libraries.libraries.size());
     for (const codegen::StaticLibraryInfo& library :
          static_libraries.libraries) {
-        if (!library.dynamic) static_only.push_back(library);
+        if (!library.dynamic) static_typeinfo_libraries.push_back(library);
     }
 
     // 与 exe 通路一致：先求可达性，作为 codegen 的 keep 集合。模块模式
@@ -1438,7 +1441,7 @@ int build_link_image_for_cli(CommandContext& context, const std::string& input,
 
     codegen::ProgramObjectOptions options;
     options.skip_call_statements = false;
-    options.libraries = std::move(static_only);
+    options.libraries = std::move(static_typeinfo_libraries);
     options.head0 = head0;
     options.link_plan = &link_plan;
     // C19-3：LinkImage 启动桩按 module_startup_offsets 调用直接引入模块的
@@ -1497,6 +1500,8 @@ int build_link_image_for_cli(CommandContext& context, const std::string& input,
     codegen::LinkImageOptions image_options;
     image_options.module = module;
     image_options.debug_build = debug_build;
+    // EPK 库描述表：包含工程声明与模块库表里的全部库（含 .fne 动态库），
+    // 顺序与 `link_image_library_names`（MCallLibCmd `eax` 下标）一致。
     image_options.libraries = static_libraries.libraries;
     image_options.imported_method_tags =
         imported_method_tags.empty() ? nullptr : &imported_method_tags;

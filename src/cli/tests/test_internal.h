@@ -134,10 +134,17 @@ extern "C" void* ecxx_jit_invoke_eax(void* fn, void* argument);
 
 extern "C" std::int64_t ecxx_jit_invoke_i64(void* fn);
 
+extern "C" double ecxx_jit_invoke_d(void* fn);
+
 extern "C" int ecxx_jit_invoke_ptri(void* fn, const void* ptr, int value);
 
 extern "C" int ecxx_jit_invoke_ll3(void* fn, long long a, long long b,
                                    long long c);
+
+// 三个 long long 实参、返回 long long（EDX:EAX）的 JIT 调用器：验证
+// 长整数表达式的完整 8B 结果/进位。
+extern "C" std::int64_t ecxx_jit_invoke_i64_ll3(void* fn, long long a,
+                                                 long long b, long long c);
 
 extern "C" int ecxx_jit_invoke3i(void* fn, int a, int b, int c);
 

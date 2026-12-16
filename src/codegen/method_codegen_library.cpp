@@ -1839,30 +1839,39 @@ common::Result<ResolvedCommand> resolve_library_command(
             result.info = &command;
             result.library = info;
             result.lib_index = ref.lib;
-            const std::uint64_t key = command_cache_key(ref);
-            if (const auto cached = ctx.shared->command_symbol_cache.find(key);
-                cached != ctx.shared->command_symbol_cache.end()) {
-                result.symbol = cached->second;
-            } else {
-                // 官方静态编译规则：优先使用动态库 notify 14 返回的
-                // 命令函数名；旧库未实现通知 14 时才按 egName 推导。
-                std::string preferred_name;
-                if (info->static_notify_ok &&
-                    command.index <
-                        info->static_command_function_names.size()) {
-                    preferred_name =
-                        info->static_command_function_names[command.index];
+            // LinkImage/EPK 走 `_krnl_MCallLibCmd`（运行期按库描述表加
+            // 载 .fne），不需要静态入口符号；此时不得要求
+            // `<短名>_static.lib` 存在（ECL 的 EPK 同样只依赖 .fne）。
+            // 元数据读取与 has_impl 校验已在上面完成。
+            if (ctx.options.call_abi != CallAbi::kLinkImage) {
+                const std::uint64_t key = command_cache_key(ref);
+                if (const auto cached =
+                        ctx.shared->command_symbol_cache.find(key);
+                    cached != ctx.shared->command_symbol_cache.end()) {
+                    result.symbol = cached->second;
+                } else {
+                    // 官方静态编译规则：优先使用动态库 notify 14 返回的
+                    // 命令函数名；旧库未实现通知 14 时才按 egName 推导。
+                    std::string preferred_name;
+                    if (info->static_notify_ok &&
+                        command.index <
+                            info->static_command_function_names.size()) {
+                        preferred_name =
+                            info->static_command_function_names[command.index];
+                    }
+                    auto resolved_symbol = resolve_static_command_symbol(
+                        short_name, command.eg_name, command_label(command),
+                        preferred_name);
+                    if (!resolved_symbol.ok()) {
+                        return common::Status::failure(
+                            "codegen: " +
+                            resolved_symbol.status().to_string());
+                    }
+                    const auto inserted =
+                        ctx.shared->command_symbol_cache.emplace(
+                            key, std::move(resolved_symbol.value().symbol));
+                    result.symbol = inserted.first->second;
                 }
-                auto resolved_symbol = resolve_static_command_symbol(
-                    short_name, command.eg_name, command_label(command),
-                    preferred_name);
-                if (!resolved_symbol.ok()) {
-                    return common::Status::failure(
-                        "codegen: " + resolved_symbol.status().to_string());
-                }
-                const auto inserted = ctx.shared->command_symbol_cache.emplace(
-                    key, std::move(resolved_symbol.value().symbol));
-                result.symbol = inserted.first->second;
             }
             result.returns = map_command_return(command.ret_type);
             apply_element_struct_return(result.returns, *info,
@@ -4259,7 +4268,8 @@ common::Status emit_variadic_inline(Context& ctx, std::uint16_t op,
         return {};
     }
 
-    // 先按左结合推断整条链的结果类型（Text / Binary / Int / Double）。
+    // 先按左结合推断整条链的结果类型（Text / Binary / Int / Double；
+    // 长整数型操作数按批 67 规则提升为 Double）。
     // 与 infer_expr 的 n 元路径一致：字节集上下文里的数值数组字面量与
     // `选择(...,{..},{..})` 按字节集参与，`bin ＋ {0} ＋ {0}` 才能折叠成
     // 字节集拼接。
@@ -4356,8 +4366,11 @@ common::Status emit_variadic_inline(Context& ctx, std::uint16_t op,
     std::uint32_t index = 1;
     ValueType acc_type = type_of(ctx, child_at(0));
     // 整数阶段：只要累加值与下一操作数都是整数，就用 32 位运算。
-    if (acc_type == ValueType::Double || acc_type == ValueType::Float) {
-        // Float 首操作数先拓宽为 double，直接进入浮点阶段。
+    if (acc_type == ValueType::Double || acc_type == ValueType::Float ||
+        acc_type == ValueType::Long) {
+        // Float 首操作数先拓宽为 double；Long 首操作数（EDX:EAX 8B）先落
+        // 8B 临时槽再 `fild QWORD` 拓宽为 double（ECL 实测，见
+        // docs/reference/long-inline-add-abi.md）。两者都直接进入浮点阶段。
         emit_operand_as_double(ctx, child_at(0), acc_type);
         acc_type = ValueType::Double;
     } else if (acc_type == ValueType::Int ||
@@ -4399,7 +4412,8 @@ common::Status emit_variadic_inline(Context& ctx, std::uint16_t op,
             if (next_type != ValueType::Double &&
                 next_type != ValueType::Float &&
                 next_type != ValueType::Int &&
-                next_type != ValueType::Bool) {
+                next_type != ValueType::Bool &&
+                next_type != ValueType::Long) {
                 return common::Status::failure(
                     "codegen: unsupported variadic inline operand type");
             }

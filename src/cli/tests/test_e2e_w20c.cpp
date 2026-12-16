@@ -3946,5 +3946,113 @@ Status test_w19_float_compare_eps() {
     return status;
 }
 
+// 数组字面量实参的元素类型兼容（ECL 实测，见
+// docs/reference/array-element-type-abi.md）：`#常量` 元素按常量声明类型
+// 参与检查；整数型数组形参接受整数/小数常量元素（ECL 逐元素转换到目标
+// 元素宽度），但文本型/逻辑型数组与数值型数组互不转换（ECL 10044）。
+Status test_codegen_array_element_type_compat() {
+    const std::string directory = unique_w16a_directory();
+    if (directory.empty()) {
+        return fail("array_element_type_compat: 临时目录失败");
+    }
+    const std::string project = common::path_join(directory, "ok");
+    Status status = w20d_build_project(
+        project, "数组元素类型兼容",
+        ".子程序 求和, 整数型, , 整数数组求和\n"
+        ".参数 参_数组, 整数型, 可空 数组\n"
+        "    返回 (参_数组 [1] ＋ 参_数组 [2])\n",
+        "    标准输出 (, 到文本 (求和 ({ #索引A, #索引B })) ＋ 字符 (10))\n");
+    if (status.ok()) {
+        // 整数常量（值 3/4）与小数常量（值 1.5/2.25，向零截断为 1/2）。
+        status = w19_write_file(
+            common::path_join(project, "常量.e.txt"),
+            ".版本 2\n"
+            "\n"
+            ".常量 索引A, \"3\"\n"
+            ".常量 索引B, \"4\"\n"
+            ".常量 小数A, \"1.5\"\n"
+            ".常量 小数B, \"2.25\"\n");
+    }
+    const std::string e_path = common::path_join(directory, "ok.e");
+    if (status.ok()) {
+        const CliResult t2e = run_cli({"t2e", project, e_path});
+        if (t2e.code != 0) {
+            status = fail("array_element_type_compat: t2e code=" +
+                          std::to_string(t2e.code) + " err=" + t2e.err);
+        }
+    }
+    std::string out;
+    if (status.ok()) {
+        status = w20d_compile_run("array_element_type_compat", e_path,
+                                  "7\r\n", out);
+    }
+    // 小数常量 → 整数型数组：ECL 接受并向零截断（1.5→1、2.25→2）。
+    if (status.ok()) {
+        const std::string frac = common::path_join(directory, "frac");
+        status = w20d_build_project(
+            frac, "数组元素小数截断",
+            ".子程序 求和, 整数型, , 整数数组求和\n"
+            ".参数 参_数组, 整数型, 可空 数组\n"
+            "    返回 (参_数组 [1] ＋ 参_数组 [2])\n",
+            "    标准输出 (, 到文本 (求和 ({ #小数A, #小数B })) ＋ 字符 (10))\n");
+        if (status.ok()) {
+            status = w19_write_file(
+                common::path_join(frac, "常量.e.txt"),
+                ".版本 2\n"
+                "\n"
+                ".常量 小数A, \"1.5\"\n"
+                ".常量 小数B, \"2.25\"\n");
+        }
+        const std::string frac_e = common::path_join(directory, "frac.e");
+        if (status.ok()) {
+            const CliResult t2e = run_cli({"t2e", frac, frac_e});
+            if (t2e.code != 0) {
+                status = fail("array_element_type_compat frac: t2e code=" +
+                              std::to_string(t2e.code) + " err=" + t2e.err);
+            }
+        }
+        if (status.ok()) {
+            status = w20d_compile_run("array_element_type_compat_frac",
+                                      frac_e, "3\r\n", out);
+        }
+    }
+    // 负例：文本常量元素 → 整数型数组形参，仍须报元素类型不匹配。
+    if (status.ok()) {
+        const std::string bad = common::path_join(directory, "bad");
+        status = w20d_build_project(
+            bad, "数组元素类型不兼容",
+            ".子程序 求和, 整数型, , 整数数组求和\n"
+            ".参数 参_数组, 整数型, 数组\n"
+            "    返回 (参_数组 [1])\n",
+            "    标准输出 (, 到文本 (求和 ({ #文本A })) ＋ 字符 (10))\n");
+        if (status.ok()) {
+            status = w19_write_file(
+                common::path_join(bad, "常量.e.txt"),
+                ".版本 2\n"
+                "\n"
+                ".常量 文本A, “abc”\n");
+        }
+        if (status.ok()) {
+            const std::string exe_path =
+                common::path_join(directory, "bad.exe");
+            const CliResult result = run_cli({"exe", bad, exe_path});
+            if (result.code == 0) {
+                status = fail(
+                    "array_element_type_compat: 文本常量数组被错误放行");
+            } else if (result.err.find("element type mismatch") ==
+                           std::string::npos &&
+                       result.err.find("ECL_10044") ==
+                           std::string::npos &&
+                       result.err.find("文本型 数组") ==
+                           std::string::npos) {
+                status = fail(
+                    "array_element_type_compat: 意外错误: " + result.err);
+            }
+        }
+    }
+    remove_directory_tree(directory);
+    return status;
+}
+
 }  // namespace detail
 }  // namespace ecxx::cli

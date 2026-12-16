@@ -1220,6 +1220,79 @@ std::optional<ValueType> clone_const_concrete_type(Context& ctx,
     if (!inferred.ok()) return std::nullopt;
     return inferred.value();
 }
+
+// `选择` 的窗口/控件/菜单对象分支。返回分支的 8B 组件类型码（窗口
+// 0x00010001、控件/菜单库类型码），0 表示普通标量分支。
+//   - 静态对象引用（窗口对象字面量 / 控件）走 resolve_object_ref_expr；
+//   - 窗口/控件类型的变量/参数/字段/数组元素走 expression_type_code +
+//     存储槽（槽内是 8B `{lo=obj, hi=unit}`）。
+// 只识别 RefExpr/Member/Index 存储或静态引用，不把调用结果当对象分支
+// （调用返回组件沿用既有 32 位标量行为）。
+std::uint32_t select_branch_object_type_code(Context& ctx, ast::ExprId id,
+                                             std::uint32_t depth) {
+    const ast::Expr* expr = ast::expr_at(ctx.program, id);
+    if (expr == nullptr) return 0;
+    if (expr->kind == ast::ExprKind::RefExpr ||
+        expr->kind == ast::ExprKind::Member) {
+        auto object = resolve_object_ref_expr(ctx, *expr, 0);
+        if (object.ok() && object.value().type_code != 0) {
+            const std::uint32_t code =
+                object.value().type_code & ~0x20000000u;
+            if (code == kWindowTypeCode ||
+                type_is_support_component(ctx, code)) {
+                return code;
+            }
+        }
+    }
+    if (expr->kind == ast::ExprKind::RefExpr ||
+        expr->kind == ast::ExprKind::Member ||
+        expr->kind == ast::ExprKind::Index) {
+        auto code = expression_type_code(ctx, id, depth + 1);
+        if (code.ok()) {
+            const std::uint32_t actual = code.value() & ~0x20000000u;
+            if (actual == kWindowTypeCode ||
+                type_is_support_component(ctx, actual)) {
+                return actual;
+            }
+        }
+    }
+    return 0;
+}
+
+// 把 `选择` 的对象分支求值到 EAX=obj（窗口对象/单元 TAG）、EDX=unit
+// （自身/控件/菜单 TAG）。ECL 实测（docs/reference/
+// select-window-object-abi.md）：窗口对象字面量是立即数，窗口型变量/参数
+// 是槽内 8B 读取。`空` 字面量 → {0,0}。
+common::Status emit_select_object_value(Context& ctx, ast::ExprId id) {
+    const ast::Expr* expr = ast::expr_at(ctx.program, id);
+    if (expr == nullptr) {
+        return common::Status::failure(
+            "codegen: 选择 的对象分支表达式缺失");
+    }
+    if (is_empty_literal(ctx, id)) {
+        ctx.emitter.xor_r32_r32(Reg::eax, Reg::eax);
+        ctx.emitter.xor_r32_r32(Reg::edx, Reg::edx);
+        return {};
+    }
+    if (expr->kind == ast::ExprKind::RefExpr ||
+        expr->kind == ast::ExprKind::Member) {
+        auto object = resolve_object_ref_expr(ctx, *expr, 0);
+        if (object.ok()) {
+            ctx.emitter.mov_r32_imm32(Reg::eax, object.value().window_tag);
+            ctx.emitter.mov_r32_imm32(Reg::edx, object.value().unit_tag);
+            return {};
+        }
+    }
+    // 窗口/控件类型的变量/参数/字段/数组元素：槽内 8B {obj, unit}。
+    if (auto status = emit_storage_address(ctx, id, Reg::edx, 0);
+        !status.ok()) {
+        return status;
+    }
+    ctx.emitter.mov_r32_mem(Reg::ecx, mem(Reg::edx, 4));
+    ctx.emitter.mov_r32_mem(Reg::eax, mem(Reg::edx));
+    ctx.emitter.mov_r32_r32(Reg::edx, Reg::ecx);
+    return {};
+}
 }  // namespace
 
 // `选择`/`多项选择` 共用的静态推断。`choose=false` 时为三个实参的选择，
@@ -1285,6 +1358,58 @@ common::Result<SelectChooseInference> infer_select_choose(
         if (const auto constant = fold_const_number(ctx.program, child(0))) {
             constant_selector = true;
             selected_branch = *constant != 0.0 ? 0u : 1u;
+        }
+    }
+
+    // 窗口/控件/菜单对象分支：`选择(cond, 窗口A, 窗口B)` 的结果是 8B
+    // `{lo=obj, hi=unit}` 组件值（ECL 实测，docs/reference/
+    // select-window-object-abi.md）。常量选择器只看选中分支；非常量要求
+    // 所有非空分支都是同一组件类型。`多项选择` 暂不启用（发射器未实现
+    // 对象布局），保持既有标量行为。
+    if (!choose) {
+        const auto branch_object = [&](std::uint32_t index) {
+            return select_branch_object_type_code(
+                ctx, child(first_branch + index), depth);
+        };
+        if (constant_selector) {
+            const std::uint32_t code = branch_object(selected_branch);
+            if (code != 0) {
+                SelectChooseInference object_out;
+                object_out.constant_selector = true;
+                object_out.selected_branch = selected_branch;
+                object_out.type = ValueType::Int;  // 对象值按 Int 建模
+                object_out.result_type_code = code;
+                object_out.object_type_code = code;
+                return object_out;
+            }
+        } else {
+            std::uint32_t common_object = 0;
+            bool all_objects = true;
+            bool any_object = false;
+            for (std::uint32_t i = 0; i < branch_count; ++i) {
+                const ast::ExprId id = child(first_branch + i);
+                if (is_empty_literal(ctx, id)) continue;
+                const std::uint32_t code = branch_object(i);
+                if (code == 0) {
+                    all_objects = false;
+                    break;
+                }
+                any_object = true;
+                if (common_object == 0) {
+                    common_object = code;
+                } else if (common_object != code) {
+                    return common::Status::failure(
+                        "错误(10084): “选择”和“多项选择”命令的各备选参数数据"
+                        "类型必须相同或可以互相转换。");
+                }
+            }
+            if (all_objects && any_object) {
+                SelectChooseInference object_out;
+                object_out.type = ValueType::Int;
+                object_out.result_type_code = common_object;
+                object_out.object_type_code = common_object;
+                return object_out;
+            }
         }
     }
 
@@ -3832,6 +3957,10 @@ common::Status emit_select_expr(Context& ctx, const ast::Expr& expr) {
     // B100 R3 Q4：常量条件静态折叠——只发射选中分支（与 ECL 一致；
     // 未选中分支可以异构，不再触发 10084）。
     if (inferred.value().constant_selector) {
+        if (inferred.value().object_type_code != 0) {
+            return emit_select_object_value(
+                ctx, child(1 + inferred.value().selected_branch));
+        }
         return emit_expr(
             ctx, child(1 + inferred.value().selected_branch), 0);
     }
@@ -3840,6 +3969,45 @@ common::Status emit_select_expr(Context& ctx, const ast::Expr& expr) {
     const ast::ExprId false_id = child(2);
     const bool true_all = expr_is_all_type(ctx, true_id);
     const bool false_all = expr_is_all_type(ctx, false_id);
+
+    // 窗口/控件/菜单对象分支：8B `{lo=obj, hi=unit}` 物化到调用方临时槽，
+    // 结果 EDX:EAX = {obj, unit}（ECL 实测，docs/reference/
+    // select-window-object-abi.md）。条件按 bool 归一化后 test/jz。
+    if (inferred.value().object_type_code != 0) {
+        constexpr std::uint32_t kSlot = 0;
+        constexpr std::uint32_t kFrame = 8;
+        ctx.emitter.sub_r32_imm32(Reg::esp, kFrame);
+        if (auto status = emit_expr(ctx, cond_id, 0); !status.ok())
+            return status;
+        emit_normalize_bool(ctx, type_of(ctx, cond_id));
+        const LabelId pick_false = ctx.emitter.create_label();
+        const LabelId done = ctx.emitter.create_label();
+        ctx.emitter.test_r32_r32(Reg::eax, Reg::eax);
+        ctx.emitter.jcc_label(Condition::e, pick_false);
+        if (auto status = emit_select_object_value(ctx, true_id);
+            !status.ok()) {
+            return status;
+        }
+        ctx.emitter.mov_mem_r32(mem(Reg::esp, kSlot), Reg::eax);
+        ctx.emitter.mov_mem_r32(mem(Reg::esp, kSlot + 4), Reg::edx);
+        ctx.emitter.jmp_label(done);
+        ctx.emitter.bind_label(pick_false);
+        if (auto status = emit_select_object_value(ctx, false_id);
+            !status.ok()) {
+            return status;
+        }
+        ctx.emitter.mov_mem_r32(mem(Reg::esp, kSlot), Reg::eax);
+        ctx.emitter.mov_mem_r32(mem(Reg::esp, kSlot + 4), Reg::edx);
+        ctx.emitter.bind_label(done);
+        ctx.emitter.mov_r32_mem(Reg::eax, mem(Reg::esp, kSlot));
+        ctx.emitter.mov_r32_mem(Reg::edx, mem(Reg::esp, kSlot + 4));
+        ctx.emitter.add_r32_imm32(Reg::esp, kFrame);
+        ctx.expr_owner = TextOwner::None;
+        ctx.expr_bin_owner = BinOwner::None;
+        ctx.expr_all_valid = false;
+        ctx.expr_all_owned = false;
+        return {};
+    }
 
     // 两侧全 ALL：ECL p1d OBJ 保留 12B {lo=EAX,hi=EDX,dt=ECX}；选中点按
     // dt∈{4,5} 深拷贝并释放两侧原临时块，最后把三寄存器原样传出。

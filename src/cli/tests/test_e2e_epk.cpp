@@ -1530,6 +1530,192 @@ Status test_w53_epk_declaration_libraries() {
     return {};
 }
 
+// C（2026-12-16）：声明 `.ec` 必须导出“导出方法形参/返回类型引用的自定义
+// 数据类型”，并沿类型成员传递闭包，命中类型置 flag=0x1；库表包含类型成员
+// 引用的支持库。ECL 实测（`main_fix.e` → `bak.ec`）：源 `.e` 的 4 个
+// flag=0 类型 0x4106C770..0x4106C773 因导出方法形参 0x4106C773（成员再
+// 引用 770/771/772）全部进入声明 `.ec` 且 flag=0x1，lib 表含成员引用的
+// eGrid。公开类程序集仍不进入声明（回归）。
+Status test_epk_decl_export_signature_types() {
+    const std::string directory = unique_w16a_directory();
+    if (directory.empty()) {
+        return fail("epk_decl_export_signature_types: 无法创建临时目录");
+    }
+    const std::string project = common::path_join(directory, "module");
+    const std::string config =
+        "{\n"
+        "    \"程序类型\": 1000,\n"
+        "    \"名称\": \"epk_decl_export_signature_types\",\n"
+        "    \"作者\": \"\",\n"
+        "    \"描述\": \"\",\n"
+        "    \"版本\": {\"主版本\": 1, \"次版本\": 0},\n"
+        "    \"支持库\": [\"krnln\", \"eDB\"],\n"
+        "    \"模块\": []\n"
+        "}\n";
+    // 内层类型（未标公开）被外层类型的成员引用；外层类型含一个 eDB
+    // `记录集` 成员。导出方法只引用外层类型，两者都必须进入声明。
+    const std::string types =
+        ".版本 2\n"
+        ".数据类型 内层类型\n"
+        ".成员 值, 整数型\n"
+        ".数据类型 外层类型\n"
+        ".成员 内, 内层类型\n"
+        ".成员 记录, 记录集\n";
+    const std::string code =
+        ".版本 2\n"
+        ".支持库 krnln\n"
+        ".支持库 eDB\n"
+        ".程序集 程序集1\n"
+        ".子程序 _启动子程序, 整数型\n"
+        "    返回 (0)\n"
+        ".子程序 取外层, 外层类型, 公开\n"
+        ".局部变量 x, 外层类型\n"
+        "    返回 (x)\n";
+    // 公开类（0x49 程序集）不进入声明（回归）。
+    const std::string klass =
+        ".版本 2\n"
+        ".支持库 krnln\n"
+        ".程序集 公开类, 公开\n"
+        ".程序集变量 n, 整数型\n"
+        ".子程序 _初始化\n"
+        ".子程序 _销毁\n";
+    const std::string epk_path =
+        common::path_join(directory, "epk_decl_export_signature_types.epk");
+    const std::string decl_path =
+        common::path_join(directory, "epk_decl_export_signature_types.ec");
+    Status status;
+    do {
+        if (auto written = w19_write_file(
+                common::path_join(project, "配置.config.json"), config);
+            !written.ok()) {
+            status = written;
+            break;
+        }
+        if (auto written = w19_write_file(
+                common::path_join(common::path_join(project, "代码"),
+                                  "程序集1.static.e.txt"),
+                code);
+            !written.ok()) {
+            status = written;
+            break;
+        }
+        if (auto written = w19_write_file(
+                common::path_join(project, "自定义类型.e.txt"), types);
+            !written.ok()) {
+            status = written;
+            break;
+        }
+        if (auto written = w19_write_file(
+                common::path_join(common::path_join(project, "代码"),
+                                  "公开类.class.e.txt"),
+                klass);
+            !written.ok()) {
+            status = written;
+            break;
+        }
+        const CliResult result = run_cli({"epk", project, epk_path});
+        if (result.code != 0) {
+            status = fail("epk_decl_export_signature_types: epk exit=" +
+                          std::to_string(result.code) + " err=" + result.err);
+            break;
+        }
+        auto decl_read = common::read_all(decl_path);
+        if (!decl_read.ok()) {
+            status = fail("epk_decl_export_signature_types: 缺少声明 .ec");
+            break;
+        }
+        std::vector<std::uint8_t> bytes = decl_read.value();
+        container::Container parsed;
+        if (!parsed.parse_buffer(std::move(bytes)).ok()) {
+            status = fail("epk_decl_export_signature_types: 声明容器解析失败");
+            break;
+        }
+        std::optional<std::span<const std::uint8_t>> program_data;
+        for (std::size_t i = 0; i < parsed.segment_count(); ++i) {
+            if (parsed.segments()[i].type_tag ==
+                model::kProgramSegmentTypeTag) {
+                program_data = parsed.data(i);
+                break;
+            }
+        }
+        if (!program_data.has_value()) {
+            status = fail("epk_decl_export_signature_types: 缺少 0x300 段");
+            break;
+        }
+        auto segment = model::ProgramSegment::parse(program_data.value());
+        if (!segment.ok()) {
+            status = fail(
+                "epk_decl_export_signature_types: 0x300 解析失败: " +
+                segment.status().to_string());
+            break;
+        }
+        const model::ProgramSegment& info = segment.value();
+        if (info.types.size() != 2) {
+            status = fail("epk_decl_export_signature_types: 类型数 " +
+                          std::to_string(info.types.size()) + " != 2");
+            break;
+        }
+        const model::TypeDecl& inner = info.types[0];
+        const model::TypeDecl& outer = info.types[1];
+        if (inner.name != "内层类型" || (inner.flag & 1u) == 0 ||
+            inner.members.vars.size() != 1) {
+            status = fail(
+                "epk_decl_export_signature_types: 内层类型不符 name=" +
+                inner.name + " flag=" + std::to_string(inner.flag) +
+                " members=" + std::to_string(inner.members.vars.size()));
+            break;
+        }
+        if (outer.name != "外层类型" || (outer.flag & 1u) == 0 ||
+            outer.members.vars.size() != 2) {
+            status = fail(
+                "epk_decl_export_signature_types: 外层类型不符 name=" +
+                outer.name + " flag=" + std::to_string(outer.flag) +
+                " members=" + std::to_string(outer.members.vars.size()));
+            break;
+        }
+        // 成员闭包：外层成员引用内层类型；记录集成员指向 eDB（库序号 2）。
+        if (outer.members.vars[0].type_code != inner.tag) {
+            status = fail(
+                "epk_decl_export_signature_types: 外层成员内层类型码 0x" +
+                std::to_string(outer.members.vars[0].type_code) +
+                " != 内层 TAG 0x" + std::to_string(inner.tag));
+            break;
+        }
+        const std::uint32_t record_lib =
+            (outer.members.vars[1].type_code >> 16) & 0xFFFFu;
+        if (record_lib != 2u) {
+            status = fail(
+                "epk_decl_export_signature_types: 记录集成员库序号 " +
+                std::to_string(record_lib) + " != 2（eDB）");
+            break;
+        }
+        // 库表：krnln + eDB（eDB 只能由类型成员 记录集 引入）。
+        if (info.support_libs.size() != 2 ||
+            info.support_libs[0].short_name != "krnln" ||
+            info.support_libs[1].short_name != "eDB") {
+            std::string names;
+            for (const model::SupportLib& library : info.support_libs) {
+                if (!names.empty()) names += ",";
+                names += library.short_name;
+            }
+            status = fail("epk_decl_export_signature_types: 库表=" + names +
+                          "（期望 krnln,eDB）");
+            break;
+        }
+        // 公开类程序集不进入声明（只有声明合成程序集与 1 个导出方法）。
+        if (info.assemblies.size() != 1 || info.methods.size() != 1 ||
+            info.methods[0].name != "取外层") {
+            status = fail(
+                "epk_decl_export_signature_types: 程序集/方法=" +
+                std::to_string(info.assemblies.size()) + "/" +
+                std::to_string(info.methods.size()) + "（期望 1/1 取外层）");
+            break;
+        }
+    } while (false);
+    remove_directory_tree(directory);
+    return status;
+}
+
 // W10c 实现在本文件末尾（需先声明以便挂到 W18 快速段）。
 // W53/G3-B：krnln 运行期命令表 OBJ（help+0x0c）。表项来自本机 krnln
 // 元数据 + krnln_static.lib 符号；验证表符号与某个真实命令入口被引用。
@@ -6822,6 +7008,309 @@ Status test_b104_ec_refuses_dup_method_global() {
                               result.err);
                 break;
             }
+        }
+    } while (false);
+    remove_directory_tree(directory);
+    return status;
+}
+
+// G3/EPK：库描述表必须包含工程声明的全部库（krnln 恒第一），且
+// MCallLibCmd 的 `mov eax,<库下标>` 立即数与描述表中的 0 基下标一致。
+Status test_epk_dynamic_library_description() {
+    const std::string directory = unique_w16a_directory();
+    if (directory.empty()) {
+        return fail("epk_dynamic_library_description: 无法创建临时目录");
+    }
+    const std::string project = common::path_join(directory, "project");
+    const std::string epk_path =
+        common::path_join(directory, "epkdesc.epk");
+    const std::string config =
+        "{\n"
+        "    \"程序类型\": 1000,\n"
+        "    \"名称\": \"epkdesc\",\n"
+        "    \"支持库\": [\"krnln\", \"spec\"],\n"
+        "    \"模块\": []\n"
+        "}\n";
+    const std::string code =
+        ".版本 2\n"
+        ".支持库 krnln\n"
+        ".支持库 spec\n"
+        "\n"
+        ".程序集 程序集1\n"
+        ".子程序 _启动子程序, 整数型\n"
+        "    返回 (0)\n"
+        ".子程序 接口一, 整数型, 公开\n"
+        "    延迟 (10)\n"
+        "    返回 (0)\n";
+    Status status;
+    do {
+        if (auto written = w19_write_file(
+                common::path_join(project, "配置.config.json"), config);
+            !written.ok()) {
+            status = written;
+            break;
+        }
+        if (auto written = w19_write_file(
+                common::path_join(common::path_join(project, "代码"),
+                                  "程序集1.static.e.txt"),
+                code);
+            !written.ok()) {
+            status = written;
+            break;
+        }
+        const CliResult result = run_cli({"epk", project, epk_path});
+        if (result.code != 0) {
+            status = fail("epk_dynamic_library_description: epk rc=" +
+                          std::to_string(result.code) + " err=" + result.err);
+            break;
+        }
+        auto read = common::read_all(epk_path);
+        if (!read.ok()) {
+            status = read.status();
+            break;
+        }
+        const std::vector<std::uint8_t>& bytes = read.value();
+        auto parsed = codegen::parse_link_image(bytes);
+        if (!parsed.ok()) {
+            status = fail("epk_dynamic_library_description: EPK 解析失败: " +
+                          parsed.status().to_string());
+            break;
+        }
+        const codegen::LinkImageSummary& summary = parsed.value();
+        if (summary.libraries.size() != 2 ||
+            summary.libraries[0] != "krnln" ||
+            summary.libraries[1] != "spec") {
+            std::string names;
+            for (const std::string& name : summary.libraries) {
+                if (!names.empty()) names += ",";
+                names += name;
+            }
+            status = fail(
+                "epk_dynamic_library_description: 描述表=" + names +
+                "（期望 krnln,spec）");
+            break;
+        }
+        auto spec = libmeta::load_library("spec");
+        if (!spec.ok()) {
+            status = fail("epk_dynamic_library_description: 无法读取 spec "
+                          "元数据");
+            break;
+        }
+        std::uint32_t delay_index = 0xFFFFFFFFu;
+        for (std::size_t i = 0; i < spec.value()->commands.size(); ++i) {
+            if (spec.value()->commands[i].name == "延迟") {
+                delay_index = static_cast<std::uint32_t>(i);
+                break;
+            }
+        }
+        if (delay_index == 0xFFFFFFFFu) {
+            status = fail("epk_dynamic_library_description: spec 缺少延迟");
+            break;
+        }
+        const auto u32 = [&bytes](std::size_t offset) {
+            return static_cast<std::uint32_t>(bytes[offset]) |
+                   (static_cast<std::uint32_t>(bytes[offset + 1]) << 8) |
+                   (static_cast<std::uint32_t>(bytes[offset + 2]) << 16) |
+                   (static_cast<std::uint32_t>(bytes[offset + 3]) << 24);
+        };
+        std::uint32_t code_base = 0;
+        std::size_t code_size = 0;
+        for (const codegen::LinkImageRecordInfo& record : summary.records) {
+            if (record.name != "code") continue;
+            code_base = record.data_offset;
+            code_size = record.data_size;
+        }
+        const std::uint32_t ebx = delay_index * 4;
+        bool mcalllib = false;
+        for (std::size_t at = 0; at + 12 <= code_size; ++at) {
+            // 6A 01; BB <ebx>; B8 <库下标>
+            if (bytes[code_base + at] != 0x6A ||
+                bytes[code_base + at + 1] != 0x01 ||
+                bytes[code_base + at + 2] != 0xBB) {
+                continue;
+            }
+            if (u32(code_base + at + 3) != ebx) continue;
+            if (bytes[code_base + at + 7] != 0xB8) continue;
+            // 描述表中 spec 是第 1 项（krnln=0）。
+            if (u32(code_base + at + 8) != 1u) continue;
+            mcalllib = true;
+            break;
+        }
+        if (!mcalllib) {
+            status = fail(
+                "epk_dynamic_library_description: 未找到 MCallLibCmd 序列 "
+                "(push 1; mov ebx," + std::to_string(ebx) +
+                "; mov eax,1)");
+            break;
+        }
+        bool help8 = false;
+        for (const codegen::LinkImageFixup& fixup : summary.fixups) {
+            if (fixup.kind == 0 &&
+                u32(code_base + fixup.code_offset) == 8u) {
+                help8 = true;
+                break;
+            }
+        }
+        if (!help8) {
+            status = fail(
+                "epk_dynamic_library_description: 缺少 help+0x08 thunk "
+                "fixup");
+            break;
+        }
+    } while (false);
+    remove_directory_tree(directory);
+    return status;
+}
+
+// G3/EPK：只有 `.fne`、没有 `<短名>_static.lib` 的动态库（rocket_support）
+// 必须能生成 EPK——MCallLibCmd 运行期按描述表加载 .fne，不得要求静态库。
+// 本机无 rocket_support.fne 时跳过。
+Status test_epk_dynamic_library_no_static_lib() {
+    if (!common::path_exists("D:\\e\\lib\\rocket_support.fne")) {
+        return {};
+    }
+    const std::string directory = unique_w16a_directory();
+    if (directory.empty()) {
+        return fail("epk_dynamic_library_no_static_lib: 无法创建临时目录");
+    }
+    const std::string project = common::path_join(directory, "project");
+    const std::string epk_path =
+        common::path_join(directory, "epkrocket.epk");
+    const std::string config =
+        "{\n"
+        "    \"程序类型\": 1000,\n"
+        "    \"名称\": \"epkrocket\",\n"
+        "    \"支持库\": [\"krnln\", \"rocket_support\"],\n"
+        "    \"模块\": []\n"
+        "}\n";
+    const std::string code =
+        ".版本 2\n"
+        ".支持库 krnln\n"
+        ".支持库 rocket_support\n"
+        "\n"
+        ".程序集 程序集1\n"
+        ".子程序 _启动子程序, 整数型\n"
+        "    返回 (0)\n"
+        ".子程序 接口一, 整数型, 公开\n"
+        "    .局部变量 n, 整数型\n"
+        "    n ＝ 火箭_缓冲_取条数 ()\n"
+        "    返回 (n)\n";
+    Status status;
+    do {
+        if (auto written = w19_write_file(
+                common::path_join(project, "配置.config.json"), config);
+            !written.ok()) {
+            status = written;
+            break;
+        }
+        if (auto written = w19_write_file(
+                common::path_join(common::path_join(project, "代码"),
+                                  "程序集1.static.e.txt"),
+                code);
+            !written.ok()) {
+            status = written;
+            break;
+        }
+        const CliResult result = run_cli({"epk", project, epk_path});
+        if (result.code != 0) {
+            // 修复前：静态支持库 "rocket_support" 缺少
+            // rocket_support_static.lib（rc=6）。
+            status = fail("epk_dynamic_library_no_static_lib: epk rc=" +
+                          std::to_string(result.code) + " err=" + result.err);
+            break;
+        }
+        auto read = common::read_all(epk_path);
+        if (!read.ok()) {
+            status = read.status();
+            break;
+        }
+        const std::vector<std::uint8_t>& bytes = read.value();
+        auto parsed = codegen::parse_link_image(bytes);
+        if (!parsed.ok()) {
+            status = fail(
+                "epk_dynamic_library_no_static_lib: EPK 解析失败: " +
+                parsed.status().to_string());
+            break;
+        }
+        const codegen::LinkImageSummary& summary = parsed.value();
+        if (summary.libraries.size() != 2 ||
+            summary.libraries[0] != "krnln" ||
+            summary.libraries[1] != "rocket_support") {
+            std::string names;
+            for (const std::string& name : summary.libraries) {
+                if (!names.empty()) names += ",";
+                names += name;
+            }
+            status = fail(
+                "epk_dynamic_library_no_static_lib: 描述表=" + names +
+                "（期望 krnln,rocket_support）");
+            break;
+        }
+        auto rocket = libmeta::load_library("rocket_support");
+        if (!rocket.ok()) {
+            status = fail("epk_dynamic_library_no_static_lib: 无法读取 "
+                          "rocket_support 元数据");
+            break;
+        }
+        std::uint32_t count_index = 0xFFFFFFFFu;
+        for (std::size_t i = 0; i < rocket.value()->commands.size(); ++i) {
+            if (rocket.value()->commands[i].name == "火箭_缓冲_取条数") {
+                count_index = static_cast<std::uint32_t>(i);
+                break;
+            }
+        }
+        if (count_index == 0xFFFFFFFFu) {
+            status = fail("epk_dynamic_library_no_static_lib: 元数据缺少 "
+                          "火箭_缓冲_取条数");
+            break;
+        }
+        const auto u32 = [&bytes](std::size_t offset) {
+            return static_cast<std::uint32_t>(bytes[offset]) |
+                   (static_cast<std::uint32_t>(bytes[offset + 1]) << 8) |
+                   (static_cast<std::uint32_t>(bytes[offset + 2]) << 16) |
+                   (static_cast<std::uint32_t>(bytes[offset + 3]) << 24);
+        };
+        std::uint32_t code_base = 0;
+        std::size_t code_size = 0;
+        for (const codegen::LinkImageRecordInfo& record : summary.records) {
+            if (record.name != "code") continue;
+            code_base = record.data_offset;
+            code_size = record.data_size;
+        }
+        const std::uint32_t ebx = count_index * 4;
+        bool mcalllib = false;
+        for (std::size_t at = 0; at + 12 <= code_size; ++at) {
+            // 6A 00; BB <ebx>; B8 01 00 00 00（无参命令 argc=0）
+            if (bytes[code_base + at] != 0x6A ||
+                bytes[code_base + at + 1] != 0x00 ||
+                bytes[code_base + at + 2] != 0xBB) {
+                continue;
+            }
+            if (u32(code_base + at + 3) != ebx) continue;
+            if (bytes[code_base + at + 7] != 0xB8) continue;
+            if (u32(code_base + at + 8) != 1u) continue;
+            mcalllib = true;
+            break;
+        }
+        if (!mcalllib) {
+            status = fail(
+                "epk_dynamic_library_no_static_lib: 未找到 MCallLibCmd 序列 "
+                "(push 0; mov ebx," + std::to_string(ebx) +
+                "; mov eax,1)");
+            break;
+        }
+        bool help8 = false;
+        for (const codegen::LinkImageFixup& fixup : summary.fixups) {
+            if (fixup.kind == 0 &&
+                u32(code_base + fixup.code_offset) == 8u) {
+                help8 = true;
+                break;
+            }
+        }
+        if (!help8) {
+            status = fail("epk_dynamic_library_no_static_lib: 缺少 "
+                          "help+0x08 thunk fixup");
+            break;
         }
     } while (false);
     remove_directory_tree(directory);

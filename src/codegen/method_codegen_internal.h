@@ -1064,6 +1064,11 @@ struct SelectChooseInference {
     // 0 基分支下标；发射器据此只求值选中分支。
     bool constant_selector = false;
     std::uint32_t selected_branch = 0;
+    // 窗口/控件/菜单对象分支：非 0 时结果为 8B `{lo=obj, hi=unit}` 组件值
+    // （EDX:EAX），静态结果类型码即此值（如窗口 0x00010001）。ECL 实测
+    // `选择(cond, 窗口A, 窗口B)` 把对象分支物化到调用方 8B 临时槽
+    // （docs/reference/select-window-object-abi.md）。0 表示普通标量分支。
+    std::uint32_t object_type_code = 0;
 };
 common::Result<SelectChooseInference> infer_select_choose(
     Context& ctx, const ast::Expr& expr, std::uint32_t depth, bool choose);

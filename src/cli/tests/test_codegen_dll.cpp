@@ -3882,6 +3882,335 @@ Status test_batchA_window_ref_generic_param() {
     return {};
 }
 
+// 窗口型 `参考` 形参（非通用型）传窗口对象引用：ECL 物化 8B 组件槽
+// {lo=窗口对象 TAG 0x52…, hi=窗口自身 TAG 0x06…}，再压槽地址
+// （docs/reference/ref-window-param-abi.md；ECL 探针
+// tmp/refabi_ecl.epk 测试入口 code+0x1C..0x2F：
+//   `mov edx,0x06010005; mov eax,0x52010006; mov [ebp-8],eax;
+//    mov [ebp-4],edx; lea eax,[ebp-8]; push eax`）。
+// `参考 通用型` 窗口对象走同一 8B 组件槽（batchA_window_ref_generic_param
+// 已锁定），本用例同时回归两种形参类型，确保窗口型不再落到
+// `emit_lvalue_address`（不是内存左值）。
+namespace {
+Status ref_window_param_generate(std::uint32_t param_type,
+                                 std::vector<std::uint8_t>& code) {
+    constexpr std::uint32_t kCalleeTag = 0x04B50011u;
+    constexpr std::uint32_t kCallerTag = 0x04B50012u;
+    constexpr std::uint32_t kOwner = 0x09B50011u;
+    constexpr std::uint32_t kParamTag = 0x25B50011u;
+    constexpr std::uint32_t kWindowTag = 0x52010002u;
+    constexpr std::uint32_t kSelfTag = 0x06010003u;
+
+    ast::Program program;
+    ast::AstBuilder builder(program.arena);
+    program.libraries.push_back(builder.intern("krnln"));
+    const std::uint32_t param_index =
+        static_cast<std::uint32_t>(program.vars.size());
+    // 参考 可空（flags = 2|4）。
+    program.vars.push_back(
+        w50_param(builder, kParamTag, param_type, "窗口", 6u));
+
+    ast::Assembly assembly;
+    assembly.name = builder.intern("窗口参考形参");
+    assembly.tag = kOwner;
+    program.assemblies.push_back(assembly);
+
+    ast::Method callee;
+    callee.name = builder.intern("窗口打开计数");
+    callee.tag = kCalleeTag;
+    callee.owner = kOwner;
+    callee.params = ast::Range{param_index, 1};
+    callee.body = w17_block(builder, {});
+    program.methods.push_back(callee);
+
+    ast::Ref method_ref;
+    method_ref.kind = ast::RefKind::Method;
+    method_ref.tag = kCalleeTag;
+    method_ref.name = builder.intern("窗口打开计数");
+    method_ref.bound = 1;
+    ast::Stmt call;
+    call.kind = ast::StmtKind::CallStmt;
+    call.ref = builder.add_ref(method_ref);
+    call.kids = builder.add_expr_children(
+        std::vector<ast::ExprId>{w17_variable(builder, kWindowTag)});
+    ast::Method caller;
+    caller.name = builder.intern("_窗口1_创建完毕");
+    caller.tag = kCallerTag;
+    caller.owner = kOwner;
+    caller.ret_type = 0;
+    caller.body = w17_block(builder, {builder.add_stmt(call)});
+    program.methods.push_back(caller);
+
+    auto layout = codegen::build_program_data_layout(program);
+    if (!layout.ok()) return layout.status();
+    const codegen::UserMethodTable table = w50_user_table(program);
+    std::vector<window::WindowVariableRef> windows(1);
+    windows[0].tag = kWindowTag;
+    windows[0].object_tag = kWindowTag;
+    windows[0].self_tag = kSelfTag;
+    windows[0].name = "窗口1";
+    codegen::MethodCodegenOptions options;
+    options.windows = &windows;
+    options.user_methods = &table;
+    auto generated = codegen::generate_method_ex(
+        program, program.methods[1], layout.value(), options);
+    if (!generated.ok()) return generated.status();
+    code = generated.value().code;
+    return {};
+}
+}  // namespace
+
+Status test_ref_window_param_abi() {
+    if (!libmeta::load_library("krnln").ok()) return {};
+    // 8B 临时块写入：`mov [edx],<obj>` / `mov [edx+4],<unit>`。
+    // （kWindowTag=0x52010002、kSelfTag=0x06010003 已编码在字节序列里。）
+    const std::uint8_t obj_seq[] = {0xC7, 0x02, 0x02, 0x00, 0x01, 0x52};
+    const std::uint8_t unit_seq[] = {0xC7, 0x42, 0x04, 0x03,
+                                     0x00, 0x01, 0x06};
+    const auto has = [](const std::vector<std::uint8_t>& code,
+                        const std::uint8_t* seq, std::size_t len) {
+        return std::search(code.begin(), code.end(), seq, seq + len) !=
+               code.end();
+    };
+    const auto check = [&](std::uint32_t param_type,
+                           std::string_view label) -> Status {
+        std::vector<std::uint8_t> code;
+        if (auto status = ref_window_param_generate(param_type, code);
+            !status.ok()) {
+            return fail("ref_window_param_abi(" + std::string(label) + "): " +
+                        status.message());
+        }
+        if (!has(code, obj_seq, sizeof(obj_seq))) {
+            return fail("ref_window_param_abi(" + std::string(label) +
+                        "): 缺少 obj 组件槽写入");
+        }
+        if (!has(code, unit_seq, sizeof(unit_seq))) {
+            return fail("ref_window_param_abi(" + std::string(label) +
+                        "): 缺少 unit 组件槽写入");
+        }
+        return {};
+    };
+    // 窗口型（0x00010001）参考形参：本次修复新增路径。
+    if (auto status = check(0x00010001u, "window"); !status.ok()) {
+        return status;
+    }
+    // `通用型`（0x80000000）参考形参：既有 8B 组件槽行为回归。
+    return check(0x80000000u, "all");
+}
+
+// `选择(cond, 窗口A, 窗口B)` 的窗口/控件/菜单对象分支：结果为 8B
+// `{lo=obj, hi=unit}` 组件值（docs/reference/select-window-object-abi.md）。
+// 本生成器同时覆盖“传给按值 `窗口` 形参”与“赋给窗口型变量”。
+namespace {
+Status select_window_object_generate(std::vector<std::uint8_t>& code) {
+    constexpr std::uint32_t kCalleeTag = 0x04B60011u;
+    constexpr std::uint32_t kCallerTag = 0x04B60012u;
+    constexpr std::uint32_t kOwner = 0x09B60011u;
+    constexpr std::uint32_t kCondTag = 0x25B60001u;
+    constexpr std::uint32_t kWindowATag = 0x25B60002u;
+    constexpr std::uint32_t kWindowBTag = 0x25B60003u;
+    constexpr std::uint32_t kParamTag = 0x25B60004u;
+    constexpr std::uint32_t kWindowType = 0x00010001u;
+    constexpr std::uint32_t kBoolType = 0x80000002u;
+
+    ast::Program program;
+    ast::AstBuilder builder(program.arena);
+    program.libraries.push_back(builder.intern("krnln"));
+
+    // 调用方形参：条件 + 两个窗口型变量（按值 8B）。
+    const std::uint32_t caller_params =
+        static_cast<std::uint32_t>(program.vars.size());
+    program.vars.push_back(w50_param(builder, kCondTag, kBoolType, "条件"));
+    program.vars.push_back(
+        w50_param(builder, kWindowATag, kWindowType, "窗口A"));
+    program.vars.push_back(
+        w50_param(builder, kWindowBTag, kWindowType, "窗口B"));
+    // 被调方形参：按值 `窗口`。
+    const std::uint32_t callee_params =
+        static_cast<std::uint32_t>(program.vars.size());
+    program.vars.push_back(
+        w50_param(builder, kParamTag, kWindowType, "参_父窗口"));
+
+    ast::Assembly assembly;
+    assembly.name = builder.intern("窗口程序集_选择");
+    assembly.tag = kOwner;
+    program.assemblies.push_back(assembly);
+
+    ast::Method callee;
+    callee.name = builder.intern("g");
+    callee.tag = kCalleeTag;
+    callee.owner = kOwner;
+    callee.params = ast::Range{callee_params, 1};
+    callee.body = w17_block(builder, {});
+    program.methods.push_back(callee);
+
+    ast::Ref method_ref;
+    method_ref.kind = ast::RefKind::Method;
+    method_ref.tag = kCalleeTag;
+    method_ref.name = builder.intern("g");
+    method_ref.bound = 1;
+
+    // g (选择 (条件, 窗口A, 窗口B))
+    const ast::ExprId select_call = w17_core_call(
+        builder, 201u,
+        {w17_variable(builder, kCondTag), w17_variable(builder, kWindowATag),
+         w17_variable(builder, kWindowBTag)});
+    ast::Stmt call;
+    call.kind = ast::StmtKind::CallStmt;
+    call.ref = builder.add_ref(method_ref);
+    call.kids = builder.add_expr_children(
+        std::vector<ast::ExprId>{select_call});
+
+    // 窗口A ＝ 选择 (条件, 窗口A, 窗口B)
+    const ast::ExprId select_assign = w17_core_call(
+        builder, 201u,
+        {w17_variable(builder, kCondTag), w17_variable(builder, kWindowATag),
+         w17_variable(builder, kWindowBTag)});
+    const ast::StmtId assign = w17_assign(
+        builder, w17_variable(builder, kWindowATag), select_assign);
+
+    ast::Method caller;
+    caller.name = builder.intern("测试入口");
+    caller.tag = kCallerTag;
+    caller.owner = kOwner;
+    caller.params = ast::Range{caller_params, 3};
+    caller.body = w17_block(builder, {builder.add_stmt(call), assign});
+    program.methods.push_back(caller);
+
+    auto layout = codegen::build_program_data_layout(program);
+    if (!layout.ok()) return layout.status();
+    const codegen::UserMethodTable table = w50_user_table(program);
+    std::vector<window::WindowVariableRef> windows;
+    codegen::MethodCodegenOptions options;
+    options.windows = &windows;
+    options.user_methods = &table;
+    auto generated = codegen::generate_method_ex(
+        program, program.methods[1], layout.value(), options);
+    if (!generated.ok()) return generated.status();
+    code = generated.value().code;
+    return {};
+}
+
+// 普通标量 `选择` 回归：整数分支仍是 32 位选择，不产生 8B 组件槽。
+Status select_scalar_generate(std::vector<std::uint8_t>& code) {
+    constexpr std::uint32_t kCalleeTag = 0x04B60021u;
+    constexpr std::uint32_t kCallerTag = 0x04B60022u;
+    constexpr std::uint32_t kOwner = 0x09B60021u;
+    constexpr std::uint32_t kCondTag = 0x25B60021u;
+    constexpr std::uint32_t kParamTag = 0x25B60022u;
+    constexpr std::uint32_t kIntType = 0x80000301u;
+
+    ast::Program program;
+    ast::AstBuilder builder(program.arena);
+    program.libraries.push_back(builder.intern("krnln"));
+
+    const std::uint32_t caller_params =
+        static_cast<std::uint32_t>(program.vars.size());
+    program.vars.push_back(w50_param(builder, kCondTag, kIntType, "条件"));
+    const std::uint32_t callee_params =
+        static_cast<std::uint32_t>(program.vars.size());
+    program.vars.push_back(w50_param(builder, kParamTag, kIntType, "值"));
+
+    ast::Assembly assembly;
+    assembly.name = builder.intern("程序集_标量选择");
+    assembly.tag = kOwner;
+    program.assemblies.push_back(assembly);
+
+    ast::Method callee;
+    callee.name = builder.intern("h");
+    callee.tag = kCalleeTag;
+    callee.owner = kOwner;
+    callee.params = ast::Range{callee_params, 1};
+    callee.body = w17_block(builder, {});
+    program.methods.push_back(callee);
+
+    ast::Ref method_ref;
+    method_ref.kind = ast::RefKind::Method;
+    method_ref.tag = kCalleeTag;
+    method_ref.name = builder.intern("h");
+    method_ref.bound = 1;
+
+    const ast::ExprId select_call = w17_core_call(
+        builder, 201u,
+        {w17_variable(builder, kCondTag),
+         w17_int_literal(builder, 1), w17_int_literal(builder, 2)});
+    ast::Stmt call;
+    call.kind = ast::StmtKind::CallStmt;
+    call.ref = builder.add_ref(method_ref);
+    call.kids = builder.add_expr_children(
+        std::vector<ast::ExprId>{select_call});
+
+    ast::Method caller;
+    caller.name = builder.intern("标量入口");
+    caller.tag = kCallerTag;
+    caller.owner = kOwner;
+    caller.params = ast::Range{caller_params, 1};
+    caller.body = w17_block(builder, {builder.add_stmt(call)});
+    program.methods.push_back(caller);
+
+    auto layout = codegen::build_program_data_layout(program);
+    if (!layout.ok()) return layout.status();
+    const codegen::UserMethodTable table = w50_user_table(program);
+    codegen::MethodCodegenOptions options;
+    options.windows = nullptr;
+    options.user_methods = &table;
+    auto generated = codegen::generate_method_ex(
+        program, program.methods[1], layout.value(), options);
+    if (!generated.ok()) return generated.status();
+    code = generated.value().code;
+    return {};
+}
+}  // namespace
+
+Status test_select_window_object() {
+    if (!libmeta::load_library("krnln").ok()) return {};
+    const auto has = [](const std::vector<std::uint8_t>& code,
+                        const std::uint8_t* seq, std::size_t len) {
+        return std::search(code.begin(), code.end(), seq, seq + len) !=
+               code.end();
+    };
+    std::vector<std::uint8_t> code;
+    if (auto status = select_window_object_generate(code); !status.ok()) {
+        return fail("select_window_object: " + status.message());
+    }
+    // 8B 组件临时槽：sub esp,8；[esp]=obj（lo）；[esp+4]=unit（hi）。
+    const std::uint8_t frame[] = {0x83, 0xEC, 0x08};
+    const std::uint8_t lo_slot[] = {0x89, 0x04, 0x24};
+    const std::uint8_t hi_slot[] = {0x89, 0x54, 0x24, 0x04};
+    // 按值窗口实参：先压 unit、后压 obj。
+    const std::uint8_t push_pair[] = {0x52, 0x50};
+    // 条件分支 + 被调方按值 8B 实参（callee 由 LinkPlan 单独生成，这里只
+    // 校验调用点的成对压栈）。
+    const std::uint8_t jz_near[] = {0x0F, 0x84};
+    if (!has(code, frame, sizeof(frame))) {
+        return fail("select_window_object: 缺少 8B 组件临时槽 sub esp,8");
+    }
+    if (!has(code, lo_slot, sizeof(lo_slot))) {
+        return fail("select_window_object: 缺少 [esp]=obj 槽写入");
+    }
+    if (!has(code, hi_slot, sizeof(hi_slot))) {
+        return fail("select_window_object: 缺少 [esp+4]=unit 槽写入");
+    }
+    if (!has(code, push_pair, sizeof(push_pair))) {
+        return fail("select_window_object: 缺少 push unit; push obj");
+    }
+    if (!has(code, jz_near, sizeof(jz_near))) {
+        return fail("select_window_object: 缺少条件分支 jz");
+    }
+    // 普通标量 `选择` 回归：不产生 8B 对象槽 / 成对压栈。
+    std::vector<std::uint8_t> scalar;
+    if (auto status = select_scalar_generate(scalar); !status.ok()) {
+        return fail("select_window_object(scalar): " + status.message());
+    }
+    if (has(scalar, hi_slot, sizeof(hi_slot))) {
+        return fail("select_window_object: 标量选择误用 8B 组件槽");
+    }
+    if (has(scalar, push_pair, sizeof(push_pair))) {
+        return fail("select_window_object: 标量选择误用成对压栈");
+    }
+    return {};
+}
+
 // 批 A（remaining-codegen-abi.md §4）：结构字段中的 krnln 菜单对象按 8B
 // {obj,unit} 排布，属性写走 MWriteProperty(obj, unit, propIdx=3, -1, val)。
 Status test_batchA_menu_field_property() {
