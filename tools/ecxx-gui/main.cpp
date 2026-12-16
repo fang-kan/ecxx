@@ -31,6 +31,8 @@ constexpr wchar_t kHelpText[] =
     L"   默认输出：<工程目录的父目录>\\<目录名>.e\r\n"
     L"   目标已存在时不覆盖，自动改用 <目录名>(1).e、(2).e……\r\n"
     L"   （工程目录是驱动器/共享根时写在根目录 project.e）\r\n"
+    L"   易模块工程（配置.config.json 程序类型 1000）自动加\r\n"
+    L"   --module-decls：只写依赖模块公开声明，易语言可打开\r\n"
     L"\r\n"
     L"③ 编译：拖入 .e 文件或文本工程目录（EPK 也接受 .ec 文件）\r\n"
     L"   单选：EXE / DLL / EC / EPK\r\n"

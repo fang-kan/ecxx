@@ -761,62 +761,6 @@ std::size_t sanitize_disguised_statements(ast::Program& program) {
 }
 
 
-// t2e --module-decls：绑定完成后，依赖模块的声明节点不再写入 `.e`。
-// ECL 的模块源工程只在 0x0C 记录里保存依赖模块的符号区间，方法体直接
-// 引用区间内 TAG，声明由 IDE 从 `.ec` 读取（官方 3.36MB 模块源 `.e`
-// 即如此：只有本工程 142 个程序集/3416 个方法，无依赖方法节点）。
-// 保留 TAG/0x0C 区间与已绑定引用，只删除节点，避免 ECL IDE 在打开阶段
-// 处理数千个声明桩。
-void strip_imported_declaration_nodes(
-    ast::Program& program, const bind::ModuleImportResult& imported) {
-    if (imported.preserved_tags.empty()) return;
-    const std::unordered_set<std::uint32_t> imported_tags(
-        imported.preserved_tags.begin(), imported.preserved_tags.end());
-    // 方法：删除后重建程序集的方法区间（本工程方法顺序不变）。
-    std::vector<ast::Method> methods;
-    methods.reserve(program.methods.size());
-    for (ast::Method& method : program.methods) {
-        if (imported_tags.find(method.tag) != imported_tags.end()) continue;
-        methods.push_back(std::move(method));
-    }
-    program.methods = std::move(methods);
-    std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>>
-        assembly_ranges;
-    for (std::uint32_t i = 0; i < program.methods.size(); ++i) {
-        const ast::Method& method = program.methods[i];
-        if (method.owner == 0) continue;
-        auto& range = assembly_ranges[method.owner];
-        if (range.second == 0) range.first = i;
-        ++range.second;
-    }
-    std::vector<ast::Assembly> assemblies;
-    assemblies.reserve(program.assemblies.size());
-    for (ast::Assembly& assembly : program.assemblies) {
-        if (imported_tags.find(assembly.tag) != imported_tags.end()) continue;
-        const auto found = assembly_ranges.find(assembly.tag);
-        if (found == assembly_ranges.end()) {
-            assembly.methods = {0, 0};
-        } else {
-            assembly.methods = {found->second.first, found->second.second};
-        }
-        assemblies.push_back(std::move(assembly));
-    }
-    program.assemblies = std::move(assemblies);
-    const auto drop_tagged = [&imported_tags](auto& items) {
-        items.erase(
-            std::remove_if(items.begin(), items.end(),
-                           [&imported_tags](const auto& item) {
-                               return imported_tags.find(item.tag) !=
-                                      imported_tags.end();
-                           }),
-            items.end());
-    };
-    drop_tagged(program.types);
-    drop_tagged(program.consts);
-    drop_tagged(program.dlls);
-}
-
-
 // R10-5：0x0C 只登记 ECL 导出符号空间（方法/全局/常量/DLL/类型/程序集），
 // 不含成员 0x15/0x35 与参数 0x25。
 bool is_module_declaration_space(std::uint32_t tag) {
@@ -1010,9 +954,10 @@ void append_imported_module_public_actions(
 }
 
 
-// --module-decls：工程自身 class 程序集 action=1；文本声明模块程序集
-// action=2。ec_fallback 导入的模块声明节点稍后会被 strip 删除，不能写进
-// 0x0B（否则留下指向不存在程序集的悬空记录），这里按 preserved_tags 跳过。
+// --module-decls：工程自身 class 程序集 action=1；文本声明/ec_fallback 导入
+// 的模块程序集 action=2。ec_fallback 的声明桩现在保留在 `.e` 里（不再 strip），
+// 因此模块 class/flat 程序集必须写 action=2，否则 IDE 会把模块声明桩当成
+// 工程自身项展开（t2e-module-inline-ide.md）。
 void append_module_public_actions(
     const ast::Program& program, const text::ParseTxtProject& project,
     const bind::ModuleImportResult& imported,
@@ -1022,7 +967,14 @@ void append_module_public_actions(
     for (std::size_t i = 0; i < program.assemblies.size(); ++i) {
         const std::uint32_t tag = program.assemblies[i].tag;
         if (tag == 0) continue;
-        if (imported_tags.find(tag) != imported_tags.end()) continue;
+        const std::uint32_t space = tag >> 24;
+        if (imported_tags.find(tag) != imported_tags.end()) {
+            // 导入模块的公开程序集（类 0x49 / 平坦 0x09）→ action=2。
+            if (space == 0x49u || space == 0x09u) {
+                records.emplace_back(tag, 2u);
+            }
+            continue;
+        }
         const std::uint16_t module =
             i < project.assembly_module.size() ? project.assembly_module[i]
                                                : 0;
@@ -1030,7 +982,7 @@ void append_module_public_actions(
             records.emplace_back(tag, 2u);  // 文本声明模块程序集
             continue;
         }
-        if ((tag >> 24) == 0x49u) {
+        if (space == 0x49u) {
             records.emplace_back(tag, 1u);  // 工程自身类程序集
         }
     }
@@ -1958,11 +1910,13 @@ int build_txt_container(CommandContext& context, std::string_view project_dir_ar
 
     stage_timer.mark("events");
 
-    // 声明模式：依赖模块声明只保留 0x0C/0x0F 区间（见函数注释）。必须在
-    // rewrite_unbound_as_text / 窗口 TAG / 事件重建之后，绑定结果已定型。
-    if (module_decls) {
-        strip_imported_declaration_nodes(program, module_import);
-    }
+    // 声明模式：依赖模块的公开声明（19B 方法桩 + 类型/DLL/全局/常量）必须
+    // 保留在消费者 `.e` 里。ECL 模块源/消费者 `.e` 的真实形态就是“本工程
+    // 源码 + 0x0C 区间 + 区间内的声明桩”（原始 main_fix.e：842 本地方法 +
+    // 3557 个 19B 桩）。早期 `strip_imported_declaration_nodes` 会把
+    // ec_fallback 模块的声明桩整体删除，导致源码引用的导入类型/方法悬空，
+    // ECL 名称连接报 10001。这里不再删除（0x0C 区间由上方 record 分支写
+    // 出，必须与保留的声明节点一致）。
 
     // FromTxt 0x0C/0x0F 模块记录：身份来自声明 `.ec`（名字/路径/stat），
     // TAG 区间来自 import_modules 按空间汇总的 module_spaces。没有实际合并
@@ -1994,6 +1948,15 @@ int build_txt_container(CommandContext& context, std::string_view project_dir_ar
     } else if (module_decls && !project.module_decls.empty()) {
         // R10-5 声明模式：配置顺序 = 0x0C 记录顺序。文本模块的区间由实际
         // 声明节点 TAG 现算；ec_fallback 模块沿用 .ec 导入的空间。
+        // `module_spec_indices[j]` 是“导入结果 j → 配置记录下标”；先反查
+        // 成“记录下标 → 导入结果下标”，避免按模块名/文件名猜测（`$name.ec`
+        // 的 stem 与 `.ec` 内部名可能不同）。
+        std::unordered_map<std::size_t, std::size_t> spec_to_import;
+        spec_to_import.reserve(module_import.module_spec_indices.size());
+        for (std::size_t j = 0;
+             j < module_import.module_spec_indices.size(); ++j) {
+            spec_to_import.emplace(module_import.module_spec_indices[j], j);
+        }
         module_records.reserve(project.module_decls.size());
         for (std::size_t i = 0; i < project.module_decls.size(); ++i) {
             const text::ParseTxtModuleDecl& decl = project.module_decls[i];
@@ -2025,28 +1988,40 @@ int build_txt_container(CommandContext& context, std::string_view project_dir_ar
                 record.spaces = compute_text_module_spaces(
                     program, project, i + 1);
             } else {
-                // 回退模块：按名字/文件名匹配 import_modules 的导入结果。
-                const std::string wanted_stem =
-                    common::stem(std::string(spec.import_path()));
-                for (std::size_t j = 0;
-                     j < module_import.module_names.size(); ++j) {
-                    const std::string& name = module_import.module_names[j];
-                    if (!spec.name.empty() && name != spec.name &&
-                        name != wanted_stem) {
-                        continue;
+                // 回退模块：按 spec 下标精确取导入结果的空间区间。缺失时
+                // 再按名字/文件名匹配兜底（旧行为）。
+                std::size_t import_index = module_import.module_names.size();
+                if (const auto found = spec_to_import.find(i);
+                    found != spec_to_import.end()) {
+                    import_index = found->second;
+                }
+                if (import_index == module_import.module_names.size()) {
+                    std::string wanted_stem =
+                        common::stem(std::string(spec.import_path()));
+                    if (!wanted_stem.empty() && wanted_stem.front() == '$') {
+                        wanted_stem.erase(0, 1);
                     }
-                    if (spec.name.empty() && name != wanted_stem) continue;
-                    if (j < module_import.module_spaces.size()) {
-                        for (const bind::ModuleTagSpace& space :
-                             module_import.module_spaces[j]) {
-                            if (!is_module_declaration_space(space.tag)) {
-                                continue;
-                            }
-                            record.spaces.push_back(
-                                {space.tag, space.count});
+                    for (std::size_t j = 0;
+                         j < module_import.module_names.size(); ++j) {
+                        const std::string& name =
+                            module_import.module_names[j];
+                        if (!spec.name.empty() && name != spec.name &&
+                            name != wanted_stem) {
+                            continue;
                         }
+                        if (spec.name.empty() && name != wanted_stem) continue;
+                        import_index = j;
+                        break;
                     }
-                    break;
+                }
+                if (import_index < module_import.module_spaces.size()) {
+                    for (const bind::ModuleTagSpace& space :
+                         module_import.module_spaces[import_index]) {
+                        if (!is_module_declaration_space(space.tag)) {
+                            continue;
+                        }
+                        record.spaces.push_back({space.tag, space.count});
+                    }
                 }
             }
             module_records.push_back(std::move(record));

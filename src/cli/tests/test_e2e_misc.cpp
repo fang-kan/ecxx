@@ -361,8 +361,8 @@ Status test_t2e_module_public_actions() {
                      : std::to_string(info.public_actions[0].action)));
             break;
         }
-        // --module-decls：声明节点被 strip，工程无自身公开类 → 0x0B 不得
-        // 残留指向已删除程序集的记录。
+        // --module-decls 同样保留导入模块的公开声明桩与 0x0C 区间，
+        // 因此也必须给模块程序集写 0x0B action=2（与默认消费者一致）。
         const std::string decls_output =
             common::path_join(project, "cons_decls.e");
         const CliResult decls =
@@ -372,13 +372,28 @@ Status test_t2e_module_public_actions() {
                           std::to_string(decls.code) + " err=" + decls.err);
             break;
         }
-        const CliResult decls_info =
-            run_cli({"info", "--verbose", decls_output});
-        if (decls_info.code != 0 ||
-            decls_info.out.find("public_actions=0") == std::string::npos) {
+        container::Container decls_parsed;
+        if (auto parsed_status = decls_parsed.parse_file(decls_output);
+            !parsed_status.ok()) {
+            status = parsed_status;
+            break;
+        }
+        const model::ModuleInfo decls_info =
+            model::parse_module_info(decls_parsed);
+        std::uint32_t decls_flat_tag = 0;
+        for (const model::ModuleRecord& record :
+             decls_info.modules.modules) {
+            for (const model::ModuleSpace& space : record.spaces) {
+                if ((space.tag >> 24) == 0x09u) decls_flat_tag = space.tag;
+            }
+        }
+        if (decls_flat_tag == 0 ||
+            !decls_info.has_public_actions ||
+            decls_info.public_actions.size() != 1 ||
+            decls_info.public_actions[0].tag != decls_flat_tag ||
+            decls_info.public_actions[0].action != 2) {
             status = fail("t2e_module_public_actions: --module-decls 0x0B "
-                          "悬空: " +
-                          decls_info.out);
+                          "模块程序集 action=2 不符");
             break;
         }
     } while (false);

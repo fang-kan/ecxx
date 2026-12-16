@@ -403,6 +403,8 @@ common::Status merge_module_declarations(
     std::unordered_map<std::string, std::uint32_t>& consumer_type_by_name,
     std::unordered_map<std::string, std::uint32_t>& consumer_dll_by_name,
     const ConsumerLibrarySet& consumer_libs, bool continue_public,
+    const std::unordered_set<std::uint32_t>& public_class_tags,
+    const std::vector<model::ModuleSpace>& module_imported_ranges,
     ModuleImportResult& result);
 common::Status merge_module_file(ast::Program& consumer,
                                  const std::string& path,

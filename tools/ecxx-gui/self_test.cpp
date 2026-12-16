@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -41,6 +42,34 @@ bool write_all(HANDLE handle, const std::string& text) {
         offset += written;
     }
     return true;
+}
+
+// 自测用临时工程目录：%TEMP%\ecxx_gui_t2e_<pid>_<n>，调用方负责清理。
+std::wstring create_temp_project_dir() {
+    wchar_t temp_path[MAX_PATH] = {};
+    const DWORD length = GetTempPathW(MAX_PATH, temp_path);
+    if (length == 0 || length >= MAX_PATH) return std::wstring();
+    for (unsigned attempt = 0; attempt < 64; ++attempt) {
+        const std::wstring dir =
+            std::wstring(temp_path) + L"ecxx_gui_t2e_" +
+            std::to_wstring(GetCurrentProcessId()) + L"_" +
+            std::to_wstring(attempt);
+        if (CreateDirectoryW(dir.c_str(), nullptr) != 0) return dir;
+    }
+    return std::wstring();
+}
+
+bool write_utf8_file(const std::wstring& path, const std::string& bytes) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool ok =
+        WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()),
+                  &written, nullptr) != 0 &&
+        written == bytes.size();
+    CloseHandle(file);
+    return ok;
 }
 
 // GUI 子系统没有控制台；优先用继承的 stdout（自动化管道），其次附加
@@ -679,6 +708,112 @@ void test_test_plans(TestRunner& runner) {
                        L"测试计划：ecxx 缺失时给出错误说明");
 }
 
+void test_t2e_program_type(TestRunner& runner) {
+    const std::wstring ecxx = L"C:\\tools\\ecxx.exe";
+    const TargetInfo project = make_target_info(
+        L"C:\\work\\我的 工程", TargetKind::Directory);
+    const std::wstring expected_output = L"C:\\work\\我的 工程.e";
+
+    // 纯文本扫描：顶层 "程序类型" 数值，各种取值。
+    runner.expect_true(parse_program_type(L"{\"程序类型\":1000}").value_or(-1) ==
+                           1000,
+                       L"程序类型：1000 易模块");
+    runner.expect_true(parse_program_type(L"{\"程序类型\": 0}").value_or(-1) ==
+                           0,
+                       L"程序类型：0");
+    runner.expect_true(parse_program_type(L"{\"程序类型\": 1}").value_or(-1) ==
+                           1,
+                       L"程序类型：1");
+    runner.expect_true(parse_program_type(L"{\"程序类型\": 2}").value_or(-1) ==
+                           2,
+                       L"程序类型：2");
+    runner.expect_true(!parse_program_type(L"{\"名称\":\"x\"}").has_value(),
+                       L"程序类型：字段缺失");
+    runner.expect_true(
+        !parse_program_type(L"{\"程序类型\":\"1000\"}").has_value(),
+        L"程序类型：字符串值不识别");
+    runner.expect_true(
+        !parse_program_type(L"{\"描述\":\"程序类型 1000\"}").has_value(),
+        L"程序类型：字符串值中的同名文本不误判");
+
+    // 1000：追加 --module-decls；输入/输出参数位置不变。
+    const CommandPlan module_plan = make_t2e_plan(ecxx, project, L"", 1000);
+    runner.expect_true(module_plan.ok, L"易模块 t2e 计划可构建",
+                       module_plan.error);
+    if (module_plan.ok) {
+        runner.expect_true(module_plan.args.size() == 4,
+                           L"易模块 t2e 参数个数为 4");
+        runner.expect_eq(module_plan.args[1], project.path,
+                         L"易模块 t2e 输入参数不变");
+        runner.expect_eq(module_plan.args[2], expected_output,
+                         L"易模块 t2e 输出路径不变");
+        runner.expect_eq(module_plan.args[3], L"--module-decls",
+                         L"易模块 t2e 追加 --module-decls");
+        runner.expect_true(
+            module_plan.command_line.find(L" --module-decls") !=
+                std::wstring::npos,
+            L"易模块 t2e 命令行含 --module-decls");
+    }
+
+    // 其它类型/缺失：命令行与输出路径保持原样（不含 --module-decls）。
+    const std::wstring original_line =
+        build_command_line(ecxx, {L"t2e", project.path, expected_output});
+    for (const std::optional<int> type :
+         {std::optional<int>(0), std::optional<int>(1),
+          std::optional<int>(2), std::optional<int>(999),
+          std::optional<int>()}) {
+        const CommandPlan plan = make_t2e_plan(ecxx, project, L"", type);
+        runner.expect_true(plan.ok, L"非模块 t2e 计划可构建", plan.error);
+        if (!plan.ok) continue;
+        runner.expect_true(
+            std::find(plan.args.begin(), plan.args.end(), L"--module-decls") ==
+                plan.args.end(),
+            L"非模块 t2e 不含 --module-decls");
+        runner.expect_eq(plan.output_path, expected_output,
+                         L"非模块 t2e 输出路径不变");
+        runner.expect_eq(plan.command_line, original_line,
+                         L"非模块 t2e 命令行字节级不变");
+    }
+
+    // 文件读取：真实 UTF-8（带 BOM）配置；配置/目录缺失回退。
+    const std::wstring temp_dir = create_temp_project_dir();
+    runner.expect_true(!temp_dir.empty(), L"程序类型：创建临时工程目录");
+    if (!temp_dir.empty()) {
+        const std::wstring config_path =
+            path_join(temp_dir, kProjectConfigFileName);
+        const std::string bom_and_json =
+            std::string("\xEF\xBB\xBF") +
+            wide_to_utf8(L"{\n    \"程序类型\": 1000,\n"
+                         L"    \"名称\": \"演示\"\n}\n");
+        runner.expect_true(write_utf8_file(config_path, bom_and_json),
+                           L"程序类型：写入临时 配置.config.json");
+        runner.expect_true(read_project_program_type(temp_dir).value_or(-1) ==
+                               1000,
+                           L"程序类型：读取 UTF-8 BOM 配置得到 1000");
+        DeleteFileW(config_path.c_str());
+
+        runner.expect_true(!read_project_program_type(temp_dir).has_value(),
+                           L"程序类型：配置缺失返回空");
+        const TargetInfo temp_target =
+            make_target_info(temp_dir, TargetKind::Directory);
+        const CommandPlan fallback =
+            make_t2e_plan(ecxx, temp_target, L"",
+                          read_project_program_type(temp_dir));
+        runner.expect_true(
+            fallback.ok &&
+                std::find(fallback.args.begin(), fallback.args.end(),
+                          L"--module-decls") == fallback.args.end(),
+            L"程序类型：配置缺失时 t2e 不含 --module-decls");
+        RemoveDirectoryW(temp_dir.c_str());
+    }
+
+    runner.expect_true(!read_project_program_type(L"").has_value(),
+                       L"程序类型：空目录路径返回空");
+    runner.expect_true(
+        !read_project_program_type(L"C:\\不存在的工程目录").has_value(),
+        L"程序类型：目录不存在返回空");
+}
+
 void test_ecxx_lookup(TestRunner& runner) {
     const std::vector<std::wstring> split =
         split_path_list(L"C:\\path1;;\"C:\\path 2\";");
@@ -732,6 +867,7 @@ int run_self_test() {
     test_quoting(runner);
     test_plans(runner);
     test_test_plans(runner);
+    test_t2e_program_type(runner);
     test_ecxx_lookup(runner);
 
     runner.log += L"self-test: " + std::to_wstring(runner.passed) +

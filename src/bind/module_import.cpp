@@ -4698,6 +4698,8 @@ common::Status merge_module_declarations(
     std::unordered_map<std::string, std::uint32_t>& consumer_type_by_name,
     std::unordered_map<std::string, std::uint32_t>& consumer_dll_by_name,
     const ConsumerLibrarySet& consumer_libs, bool continue_public,
+    const std::unordered_set<std::uint32_t>& public_class_tags,
+    const std::vector<model::ModuleSpace>& module_imported_ranges,
     ModuleImportResult& result) {
     allocator.begin_module_tracking();
     const auto preserve_tag = [&result](std::uint32_t tag) {
@@ -4707,6 +4709,19 @@ common::Status merge_module_declarations(
                                    std::uint32_t new_tag,
                                    ast::RefKind kind) {
         if (old_tag != 0) add_module_mapping(result, old_tag, new_tag, kind);
+    };
+    // `.ec` 自身的 0x0C 依赖区间：落在这些区间里的符号属于模块内部导入
+    // 的嵌套依赖，不是本模块导出的公开接口（ec-info 默认口径同样排除）。
+    // 不过滤会把嵌套依赖的公开方法当成模块接口重复写出（例如
+    // `自定义信息框模块.ec`：117 个平坦公开方法里只有 7 个是本模块导出）。
+    const auto is_imported_range = [&module_imported_ranges](
+                                       std::uint32_t tag) {
+        for (const model::ModuleSpace& space : module_imported_ranges) {
+            if (model::module_range_contains(space.tag, space.count, tag)) {
+                return true;
+            }
+        }
+        return false;
     };
 
     // 字符串/库表映射（与完整导入同口径）。
@@ -4752,11 +4767,21 @@ common::Status merge_module_declarations(
     }
 
     // ---- 类程序集 / 类型 TAG 先定型（签名类型码依赖） ----
+    // 只导入模块真正导出的公开类（`.ec` 的 0x0B action=1 记录）。模块内部
+    // 私有类（含其公开方法）不属于 `.ec` 公开接口，ECL 消费者/模块源 `.e`
+    // 不会为它们写声明桩；导入会让 t2e 产物方法数翻倍并让 IDE 工程树膨胀。
     std::unordered_map<std::uint32_t, std::uint32_t> type_map;
     std::vector<DeclClassAssembly> classes;
     classes.reserve(module.assemblies.size());
     for (const ast::Assembly& assembly : module.assemblies) {
         if ((assembly.tag >> 24) != 0x49u) continue;
+        // 只导入 0x0B action=1 明确导出的公开类；模块无 0x0B 或没有公开
+        // 类时只保留平坦公开方法（与 ECL 模块源 `.e` 的 0x0C 区间一致）。
+        if (public_class_tags.find(assembly.tag) ==
+            public_class_tags.end()) {
+            continue;
+        }
+        if (is_imported_range(assembly.tag)) continue;
         DeclClassAssembly entry;
         entry.source = &assembly;
         entry.tag = allocator.allocate(0x49u);
@@ -4778,6 +4803,11 @@ common::Status merge_module_declarations(
     std::vector<DeclType> types;
     types.reserve(module.types.size());
     for (const ast::TypeDecl& type : module.types) {
+        // 只导入公开数据类型（`.ec` 导出接口）。模块私有类型不在 ECL
+        // 消费者/模块源 `.e` 的 0x0C 区间里，写出去会让 t2e 产物类型数
+        // 膨胀（原始 main_fix.e：117 个导入类型，全部为公开类型）。
+        if (!model::type_is_public(type.flag)) continue;
+        if (is_imported_range(type.tag)) continue;
         DeclType entry;
         entry.source = &type;
         const std::string name(ast::string_at(module, type.name));
@@ -4897,16 +4927,52 @@ common::Status merge_module_declarations(
     // 0x0C 区间只记导出符号，但本工程源码引用的类方法必须先能按名绑定；
     // 声明桩不携带实现体，体积/耗时可控）。
     std::vector<const ast::Method*> flat_methods;
+    // 公开类的继承闭包：ECL 把基类的公开方法按名（子类覆盖）重新归属到
+    // 派生类，并在 `.e` 里为派生类写全部（含继承）公开方法桩。只写
+    // 物理 owner 会让 `派生类.继承方法` 在 ECL 名称连接报错误(36)。
+    std::unordered_map<std::uint32_t, const ast::Assembly*> assembly_by_tag;
+    assembly_by_tag.reserve(module.assemblies.size() * 2 + 1);
+    for (const ast::Assembly& assembly : module.assemblies) {
+        assembly_by_tag.emplace(assembly.tag, &assembly);
+    }
+    std::unordered_map<std::uint32_t, std::vector<const ast::Method*>>
+        methods_by_owner;
+    methods_by_owner.reserve(classes.size() * 2 + 1);
     for (const ast::Method& method : module.methods) {
         if (!model::method_is_public(method.attr)) continue;
+        // 嵌套依赖（`.ec` 自身 0x0C 区间）的公开方法不是本模块导出接口。
+        if (is_imported_range(method.tag)) continue;
         const std::uint32_t space = method.owner >> 24;
         if (space == 0x49u) {
-            if (type_map.find(method.owner) == type_map.end()) continue;
-            class_methods[method.owner].push_back(&method);
+            methods_by_owner[method.owner].push_back(&method);
         } else if (space == 0x19u) {
             continue;  // 模块窗口/事件方法不进入声明接口
         } else {
             flat_methods.push_back(&method);
+        }
+    }
+    for (const DeclClassAssembly& entry : classes) {
+        std::unordered_set<std::uint32_t> visited;
+        std::unordered_set<std::string> seen_names;
+        std::uint32_t current = entry.source->tag;
+        auto& target = class_methods[entry.source->tag];
+        while (current != 0 && current != 0xFFFFFFFFu &&
+               visited.insert(current).second) {
+            const auto found = methods_by_owner.find(current);
+            if (found != methods_by_owner.end()) {
+                for (const ast::Method* method : found->second) {
+                    const std::string name(
+                        ast::string_at(module, method->name));
+                    // 子类同名方法覆盖祖先方法（不重复声明）。
+                    if (!name.empty() && !seen_names.insert(name).second) {
+                        continue;
+                    }
+                    target.push_back(method);
+                }
+            }
+            const auto assembly = assembly_by_tag.find(current);
+            if (assembly == assembly_by_tag.end()) break;
+            current = assembly->second->base;
         }
     }
     const auto emit_decl_method = [&](const ast::Method& source,
@@ -5028,6 +5094,10 @@ common::Status merge_module_declarations(
     for (const ast::ConstDecl& source : module.consts) {
         const std::string name(ast::string_at(module, source.name));
         if (name.empty()) continue;  // 匿名常量不是模块接口
+        // 只导入公开常量（`.ec` 导出接口）。模块私有常量不以具名形式
+        // 进入消费者 `.e`（原始 main_fix.e 的 0x18 区间只覆盖公开常量）。
+        if (!model::constant_is_public(source.flags)) continue;
+        if (is_imported_range(source.tag)) continue;
         // `继续公开`：公开常量在模块 `.ec` 中按源 flags（2/18）再导出；
         // 消费者 `.e` 里仍写 flags=4（导入标记）。
         const bool reexport =
@@ -5081,20 +5151,115 @@ common::Status merge_module_declarations(
     }
 
     // ---- 全局变量 ----
-    for (std::uint32_t i = 0; i < module.globals.count; ++i) {
-        const std::size_t index = module.globals.begin + i;
-        if (index >= module.vars.size()) break;
-        const ast::VarDecl& source = module.vars[index];
-        const std::string name(ast::string_at(module, source.name));
-        if (name.empty()) continue;
-        const std::uint32_t new_tag = clone_decl_var(source, 0x05u);
-        map_old(source.tag, new_tag, ast::RefKind::Variable);
-        ++result.stats.public_globals;
+    // 只导入公开全局（`.ec` 导出接口）。Program.globals 是单一连续区间：
+    // 插到消费者已有全局区之后，并平移其后所有参数/局部/成员区间（与完整
+    // 导入同一口径）。此处的 consumer.methods/types/dlls/assemblies 已含
+    // 本模块刚写出的声明桩，平移必须覆盖它们。
+    {
+        // 工程/先前模块已有同名全局：复用其 TAG（消除 ECL 10134 重复全局
+        // 名称），模块内部引用与消费者按名引用都指向同一符号。
+        std::unordered_map<std::string, std::uint32_t> consumer_global_by_name;
+        consumer_global_by_name.reserve(consumer.globals.count * 2 + 1);
+        for (std::uint32_t i = 0; i < consumer.globals.count; ++i) {
+            const ast::VarDecl& existing =
+                consumer.vars[consumer.globals.begin + i];
+            const std::string existing_name(
+                ast::string_at(consumer, existing.name));
+            if (!existing_name.empty()) {
+                consumer_global_by_name.emplace(existing_name, existing.tag);
+            }
+        }
+        std::vector<const ast::VarDecl*> public_globals;
+        // 模块内同名重复全局（`.ec` 自身非法但 t2e 容错）：保留首个，
+        // 其余的旧 TAG 映射到首个的新 TAG，写出后不产生 ECL 10134。
+        std::unordered_map<std::string, std::uint32_t> module_global_first;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> duplicate_globals;
+        for (std::uint32_t i = 0; i < module.globals.count; ++i) {
+            const std::size_t index = module.globals.begin + i;
+            if (index >= module.vars.size()) break;
+            const ast::VarDecl& source = module.vars[index];
+            if (!model::global_is_public(source.flags)) continue;
+            if (is_imported_range(source.tag)) continue;
+            const std::string name(ast::string_at(module, source.name));
+            if (name.empty()) continue;
+            if (const auto existing = consumer_global_by_name.find(name);
+                existing != consumer_global_by_name.end()) {
+                map_old(source.tag, existing->second, ast::RefKind::Variable);
+                continue;
+            }
+            const auto [first, inserted] =
+                module_global_first.emplace(name, source.tag);
+            if (!inserted) {
+                duplicate_globals.emplace_back(source.tag, first->second);
+                continue;
+            }
+            public_globals.push_back(&source);
+        }
+        if (!public_globals.empty()) {
+            const std::size_t insert_at =
+                consumer.globals.count != 0
+                    ? static_cast<std::size_t>(consumer.globals.begin) +
+                          consumer.globals.count
+                    : consumer.vars.size();
+            const std::size_t added = public_globals.size();
+            const auto shift = [insert_at, added](ast::Range& range) {
+                if (range.count != 0 && range.begin >= insert_at) {
+                    range.begin += static_cast<std::uint32_t>(added);
+                }
+            };
+            for (ast::Method& method : consumer.methods) {
+                shift(method.params);
+                shift(method.locals);
+            }
+            for (ast::TypeDecl& type : consumer.types) shift(type.members);
+            for (ast::DllDecl& dll : consumer.dlls) shift(dll.params);
+            for (ast::Assembly& assembly : consumer.assemblies) {
+                shift(assembly.members);
+            }
+            // 全局类型码需要 type_map 已定型（types 循环已运行）。
+            std::vector<ast::VarDecl> cloned_globals;
+            cloned_globals.reserve(added);
+            std::unordered_map<std::uint32_t, std::uint32_t> global_old_to_new;
+            global_old_to_new.reserve(added * 2 + 1);
+            for (const ast::VarDecl* source : public_globals) {
+                ast::VarDecl copy = *source;
+                copy.tag = allocator.allocate(0x05u);
+                preserve_tag(copy.tag);
+                copy.name = intern(source->name);
+                copy.remark = intern(source->remark);
+                remap_type_code(copy.type, type_map);
+                remap_type_library(copy.type, lib_map, module_lib_map);
+                copy.loc = {};
+                map_old(source->tag, copy.tag, ast::RefKind::Variable);
+                global_old_to_new.emplace(source->tag, copy.tag);
+                ++result.stats.public_globals;
+                cloned_globals.push_back(std::move(copy));
+            }
+            for (const auto& [duplicate_tag, first_tag] : duplicate_globals) {
+                if (const auto found = global_old_to_new.find(first_tag);
+                    found != global_old_to_new.end()) {
+                    map_old(duplicate_tag, found->second,
+                            ast::RefKind::Variable);
+                }
+            }
+            consumer.vars.insert(
+                consumer.vars.begin() +
+                    static_cast<std::ptrdiff_t>(insert_at),
+                std::make_move_iterator(cloned_globals.begin()),
+                std::make_move_iterator(cloned_globals.end()));
+            if (consumer.globals.count == 0) {
+                consumer.globals = {static_cast<std::uint32_t>(insert_at),
+                                    static_cast<std::uint32_t>(added)};
+            } else {
+                consumer.globals.count += static_cast<std::uint32_t>(added);
+            }
+        }
     }
 
     // ---- DLL 命令 ----
     for (const ast::DllDecl& source : module.dlls) {
         if (!model::dll_is_public(source.flag)) continue;
+        if (is_imported_range(source.tag)) continue;
         const std::string name(ast::string_at(module, source.name));
         if (name.empty()) continue;
         const auto existing = consumer_dll_by_name.find(name);
@@ -5188,6 +5353,10 @@ common::Status merge_module_file(ast::Program& consumer,
     SameNamePairingIndex same_name_index;
     // 0x0D 外部易包方法映射（tag → EPK 名）；必须在容器释放前解析。
     std::unordered_map<std::uint32_t, std::string> epk_methods;
+    // 模块真正导出的公开类（`.ec` 0x0B action=1）；声明模式只导入这些类。
+    std::unordered_set<std::uint32_t> public_class_tags;
+    // `.ec` 自身的 0x0C 依赖区间（嵌套导入），声明模式据此排除内部依赖。
+    std::vector<model::ModuleSpace> module_imported_ranges;
     const bool trace = stage_trace_enabled();
     const auto trace_start = StageClock::now();
     double trace_container_ms = 0;
@@ -5328,6 +5497,20 @@ common::Status merge_module_file(ast::Program& consumer,
         // 窗口记录/事件表只保留轻量结构，容器与资源段本体随后释放。
         module_windows = std::move(resource_model.windows);
         module_events = module_info.events;
+        // 模块真正导出的公开类 = `.ec` 0x0B 的 action=1 记录。
+        public_class_tags.reserve(module_info.public_actions.size());
+        for (const model::PublicAction& action : module_info.public_actions) {
+            if (model::public_action_is_export(action.action)) {
+                public_class_tags.insert(action.tag);
+            }
+        }
+        module_imported_ranges.clear();
+        for (const model::ModuleRecord& record :
+             module_info.modules.modules) {
+            module_imported_ranges.insert(module_imported_ranges.end(),
+                                          record.spaces.begin(),
+                                          record.spaces.end());
+        }
         trace_window_ms = stage_ms(trace_window_start, StageClock::now());
         const auto trace_meta_start = StageClock::now();
         text::ProjectMeta meta = text::read_project_meta(parsed);
@@ -5379,11 +5562,14 @@ common::Status merge_module_file(ast::Program& consumer,
     if (declaration_only) {
         result.module_names.push_back(name.empty() ? stem_of(path) : name);
         result.module_paths.push_back(path);
+        // `module_spec_indices` 由 import_modules 外层循环按 module_paths
+        // 增长统一追加（声明路径同样适用），这里不要重复 push。
         ++result.stats.modules;
         const auto status = merge_module_declarations(
             consumer, module_ast, module_index, allocator,
             consumer_const_by_name, consumer_type_by_name,
-            consumer_dll_by_name, consumer_libs, continue_public, result);
+            consumer_dll_by_name, consumer_libs, continue_public,
+            public_class_tags, module_imported_ranges, result);
         trace_dump(status.ok() ? "decl" : "failed");
         return status;
     }

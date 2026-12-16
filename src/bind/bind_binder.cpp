@@ -604,6 +604,25 @@ private:
             program_.arena.expr_children[args.begin];
         const TypeInfo actual = expr_type(first, 0, method_index);
         if (!actual.known || actual.code == 0) return;
+        // 首实参是数组时，平坦调用是全局命令（如 `取数组成员数 (变体型数组)`），
+        // 不是 `数组.成员命令()`。成员命令的接收者是对象，不能是数组；否则
+        // `取数组成员数(参数)` 会被错绑到 变体型 的成员命令 krnln#611
+        // （ECL 错误(10047)：使用错误的对象调用对象成员库命令）。原始 `.e`
+        // 对同一调用绑定全局命令 krnln#56。数组标志在 VarDecl.dims 而非类型码。
+        if (const ast::Expr* first_expr = ast::expr_at(program_, first);
+            first_expr != nullptr &&
+            first_expr->kind == ast::ExprKind::RefExpr) {
+            const ast::Ref* first_ref =
+                ast::ref_at(program_, first_expr->ref);
+            if (first_ref != nullptr) {
+                const std::uint32_t var_index = symbols_.var_index_for_tag(
+                    first_ref->tag, method_index);
+                if (var_index != UINT32_MAX &&
+                    program_.vars[var_index].dims > 0) {
+                    return;
+                }
+            }
+        }
         const std::uint32_t code = actual.code & ~0x20000000u;
         const std::uint32_t high = (code >> 16) & 0xFFFFu;
         const std::uint32_t low = code & 0xFFFFu;

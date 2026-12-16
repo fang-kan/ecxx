@@ -920,6 +920,14 @@ std::string Renderer::constant_reference(std::uint32_t tag) const {
     if (found != constants_.end() && !found->second.empty()) {
         return "#" + found->second;
     }
+    // 0x500 旧 TAG 修复表：ref 的 TAG 与 0x400 常量声明 TAG 不同（模块升级
+    // 后旧引用仍指向历史 TAG），但 0x500 记录了名字，ECL 名称连接按“名字”
+    // 解析到当前常量声明。e2t 必须同样输出 `#名字`；只写 `[TAG:]` 时 t2e
+    // 无法按名绑定，ECL 名称连接报错误(10010)（空名称未找到）。
+    const std::string named = symbol_name(tag);
+    if (!named.empty() && !name_missing(named)) {
+        return "#" + named;
+    }
     return "[TAG:" + hex8_upper(tag) + "]";
 }
 

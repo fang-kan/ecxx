@@ -5,6 +5,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -59,6 +60,20 @@ bool is_directory_path(const std::wstring& path);
 
 std::wstring default_e2t_output(const std::wstring& e_path);
 std::wstring default_t2e_output(const std::wstring& project_dir);
+
+// ---- 文本工程配置（配置.config.json） ----
+
+// 易模块程序类型：默认 t2e 会把依赖模块的私有实现全部内联进 `.e`，超大
+// 产物会让易语言加载卡死；易模块工程应改用 `--module-decls`（IDE 可打开）。
+inline constexpr int kProgramTypeModule = 1000;
+inline constexpr wchar_t kProjectConfigFileName[] = L"配置.config.json";
+
+// 从配置文本（已解码为宽字符）扫描顶层 `"程序类型"` 数值；找不到、字段
+// 缺失或值不是整数时返回 std::nullopt。纯函数，自测直接覆盖。
+std::optional<int> parse_program_type(const std::wstring& config_text);
+// 读取 `<project_dir>\配置.config.json` 的程序类型；文件缺失/不可读/无
+// 字段时返回 std::nullopt（调用方退回默认 t2e 行为，不追加参数）。
+std::optional<int> read_project_program_type(const std::wstring& project_dir);
 
 // t2e 输出不覆盖已有文件：base 存在时依次尝试 base(1)、base(2)……。
 // max_suffix 为上限（含）；全部存在时 path 为空且 limit_hit=true。
@@ -118,9 +133,12 @@ struct CommandPlan {
 // 使用已判定的目标构造计划（纯逻辑，自测可直接调用）。
 CommandPlan make_e2t_plan(const std::wstring& ecxx, const TargetInfo& target);
 // output_path 为空时使用 default_t2e_output；GUI 传入已选好的不覆盖路径。
+// program_type 为文本工程 `配置.config.json` 的“程序类型”；等于
+// kProgramTypeModule(1000) 时自动追加 `--module-decls`（避免依赖模块私有
+// 实现全部内联、易语言加载卡死），其它值/缺失保持原命令行不变。
 CommandPlan make_t2e_plan(const std::wstring& ecxx, const TargetInfo& target,
-                          const std::wstring& output_path =
-                              std::wstring());
+                          const std::wstring& output_path = std::wstring(),
+                          std::optional<int> program_type = std::nullopt);
 // debug_build 对 EXE/DLL/EC/EPK 全部生效（--debug-build）。
 // mode 仅对 EXE/DLL 生效；EC/EPK 忽略。
 CommandPlan make_compile_plan(const std::wstring& ecxx,

@@ -377,7 +377,8 @@ void paint_window(AppState& state, HDC dc) {
     draw_zone(dc, state.zones[kZoneT2e],
               L"② t2e    文本工程目录 → .e 文件",
               L"拖入文本工程文件夹；默认输出："
-              L"<工程目录的父目录>\\<目录名>.e");
+              L"<工程目录的父目录>\\<目录名>.e；"
+              L"易模块工程（程序类型 1000）自动加 --module-decls");
     draw_zone(dc, state.zones[kZoneCompile],
               L"③ 编译    .e / 文本工程 / 模块 → EXE / DLL / EC / EPK",
               compile_zone_detail(state));
@@ -539,6 +540,12 @@ void start_t2e(AppState& state, const std::wstring& path) {
         append_log(state,
                    L"[提示] 目标已存在，t2e 不覆盖，改用副本名：\r\n  " +
                        plan.output_path + L"\r\n");
+    }
+    if (plan.ok && !plan.args.empty() &&
+        plan.args.back() == L"--module-decls") {
+        append_log(state,
+                   L"[提示] 易模块工程（程序类型 1000）：自动使用 "
+                   L"--module-decls，只写依赖模块公开声明（IDE 可打开）。\r\n");
     }
     start_plan(state, plan, L"t2e", false);
 }

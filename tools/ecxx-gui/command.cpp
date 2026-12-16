@@ -190,6 +190,120 @@ std::wstring default_t2e_output(const std::wstring& project_dir) {
     return path_join(parent_directory(project_dir), name + L".e");
 }
 
+namespace {
+
+bool is_space_w(wchar_t ch) {
+    return ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n';
+}
+
+bool is_digit_w(wchar_t ch) { return ch >= L'0' && ch <= L'9'; }
+
+// 配置文本优先按 UTF-8（严格）解码，失败退回系统 ANSI 代码页。
+std::wstring decode_config_bytes(const std::string& bytes, std::size_t offset) {
+    if (offset >= bytes.size()) return std::wstring();
+    const char* data = bytes.data() + offset;
+    const int length = static_cast<int>(bytes.size() - offset);
+    int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, data,
+                                     length, nullptr, 0);
+    UINT code_page = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    if (needed <= 0) {
+        code_page = CP_ACP;
+        flags = 0;
+        needed = MultiByteToWideChar(code_page, flags, data, length, nullptr, 0);
+    }
+    if (needed <= 0) return std::wstring();
+    std::wstring text(static_cast<std::size_t>(needed), L'\0');
+    if (MultiByteToWideChar(code_page, flags, data, length, text.data(),
+                            needed) <= 0) {
+        return std::wstring();
+    }
+    return text;
+}
+
+}  // namespace
+
+std::optional<int> parse_program_type(const std::wstring& config_text) {
+    const std::wstring key = L"\"程序类型\"";
+    std::size_t search = 0;
+    while ((search = config_text.find(key, search)) != std::wstring::npos) {
+        // 仅接受对象成员位置（前一个非空白字符为 '{' 或 ','），避免命中
+        // 描述等字符串值里的同名文本。
+        std::size_t previous = search;
+        while (previous > 0 && is_space_w(config_text[previous - 1])) {
+            --previous;
+        }
+        const bool key_context =
+            previous > 0 && (config_text[previous - 1] == L'{' ||
+                             config_text[previous - 1] == L',');
+        if (key_context) {
+            std::size_t cursor = search + key.size();
+            while (cursor < config_text.size() &&
+                   is_space_w(config_text[cursor])) {
+                ++cursor;
+            }
+            if (cursor < config_text.size() && config_text[cursor] == L':') {
+                ++cursor;
+                while (cursor < config_text.size() &&
+                       is_space_w(config_text[cursor])) {
+                    ++cursor;
+                }
+                bool negative = false;
+                if (cursor < config_text.size() &&
+                    config_text[cursor] == L'-') {
+                    negative = true;
+                    ++cursor;
+                }
+                if (cursor < config_text.size() &&
+                    is_digit_w(config_text[cursor])) {
+                    long long value = 0;
+                    while (cursor < config_text.size() &&
+                           is_digit_w(config_text[cursor])) {
+                        value = value * 10 + (config_text[cursor] - L'0');
+                        if (value > 100000000LL) return std::nullopt;
+                        ++cursor;
+                    }
+                    return static_cast<int>(negative ? -value : value);
+                }
+                return std::nullopt;
+            }
+        }
+        search += key.size();
+    }
+    return std::nullopt;
+}
+
+std::optional<int> read_project_program_type(const std::wstring& project_dir) {
+    if (project_dir.empty()) return std::nullopt;
+    const std::wstring path = path_join(project_dir, kProjectConfigFileName);
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return std::nullopt;
+    LARGE_INTEGER size{};
+    std::string bytes;
+    bool ok = GetFileSizeEx(file, &size) != 0 && size.QuadPart > 0 &&
+              size.QuadPart <= (1 << 20);
+    if (ok) {
+        bytes.resize(static_cast<std::size_t>(size.QuadPart));
+        DWORD read = 0;
+        ok = ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()),
+                      &read, nullptr) != 0 &&
+             read == static_cast<DWORD>(bytes.size());
+    }
+    CloseHandle(file);
+    if (!ok) return std::nullopt;
+    // 跳过 UTF-8 BOM（易语言 e2t 生成的配置带 BOM）。
+    std::size_t offset = 0;
+    if (bytes.size() >= 3 &&
+        static_cast<unsigned char>(bytes[0]) == 0xEF &&
+        static_cast<unsigned char>(bytes[1]) == 0xBB &&
+        static_cast<unsigned char>(bytes[2]) == 0xBF) {
+        offset = 3;
+    }
+    return parse_program_type(decode_config_bytes(bytes, offset));
+}
+
 T2eOutputChoice choose_t2e_output(
     const std::wstring& base_path,
     const std::function<bool(const std::wstring&)>& exists,
@@ -349,7 +463,8 @@ CommandPlan make_e2t_plan(const std::wstring& ecxx, const TargetInfo& target) {
 }
 
 CommandPlan make_t2e_plan(const std::wstring& ecxx, const TargetInfo& target,
-                          const std::wstring& output_path) {
+                          const std::wstring& output_path,
+                          std::optional<int> program_type) {
     if (ecxx.empty()) return make_error(kEcxxMissing);
     if (target.kind != TargetKind::Directory) {
         return make_error(L"t2e 只接受文本工程目录；请拖入文件夹。");
@@ -357,8 +472,14 @@ CommandPlan make_t2e_plan(const std::wstring& ecxx, const TargetInfo& target,
     const std::wstring output = output_path.empty()
                                     ? default_t2e_output(target.path)
                                     : output_path;
+    std::vector<std::wstring> args{L"t2e", target.path, output};
+    // 易模块工程：只写依赖模块的公开声明桩（0x0C 导入 + 19B 声明），
+    // 避免默认 t2e 把私有实现全部内联导致易语言加载卡死。
+    if (program_type && *program_type == kProgramTypeModule) {
+        args.emplace_back(L"--module-decls");
+    }
     CommandPlan plan;
-    fill_plan(plan, ecxx, {L"t2e", target.path, output}, output,
+    fill_plan(plan, ecxx, std::move(args), output,
               parent_directory(target.path));
     return plan;
 }
@@ -454,7 +575,8 @@ CommandPlan plan_t2e(const std::wstring& ecxx, const std::wstring& path) {
             L"t2e 输出副本名已达上限（" +
             std::to_wstring(kT2eMaxSuffix) + L"），请清理已有文件。");
     }
-    return make_t2e_plan(ecxx, target, choice.path);
+    return make_t2e_plan(ecxx, target, choice.path,
+                         read_project_program_type(target.path));
 }
 
 CommandPlan plan_compile(const std::wstring& ecxx, const std::wstring& path,

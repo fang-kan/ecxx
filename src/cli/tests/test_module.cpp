@@ -2285,27 +2285,30 @@ Status test_t2e_module_decls() {
         return status;
     }
 
-    // 默认模式仍克隆模块方法（含私有）；声明模式不写任何依赖方法节点，
-    // 只保留 0x0C 记录里的 TAG 区间（等价 ECL 模块源 `.e`）。
-    if (full_program.methods.size() <= decl_program.methods.size()) {
-        remove_directory_tree(directory);
-        return fail("module_decls: 方法数未下降 full=" +
-                    std::to_string(full_program.methods.size()) + " decl=" +
-                    std::to_string(decl_program.methods.size()));
-    }
+    // 默认模式仍克隆模块方法（含私有）；声明模式只保留依赖模块的公开
+    // 声明桩（19B/attr 0x80），不写私有实现（等价 ECL 模块源 `.e` 的
+    // “本工程方法 + 0x0C 区间 + 区间内声明桩”形态）。
     bool decl_has_public = false;
     bool decl_has_private = false;
     bool decl_has_own = false;
+    bool decl_public_is_stub = false;
     for (const ast::Method& method : decl_program.methods) {
         const std::string name(ast::string_at(decl_program, method.name));
-        if (name == "公开加") decl_has_public = true;
+        if (name == "公开加") {
+            decl_has_public = true;
+            // 声明桩：attr 公开位 0x80，body 为 19B 空块（无实现）。
+            decl_public_is_stub = (method.attr & 0x80u) != 0;
+        }
         if (name == "私有乘") decl_has_private = true;
         if (name == "_启动子程序") decl_has_own = true;
     }
-    if (decl_has_public || decl_has_private || !decl_has_own) {
+    if (!decl_has_public || decl_has_private || !decl_has_own ||
+        !decl_public_is_stub) {
         remove_directory_tree(directory);
-        return fail("module_decls: 声明模式仍含依赖方法节点 public=" +
-                    std::to_string(decl_has_public) + " private=" +
+        return fail("module_decls: 声明模式应保留公开声明桩且不含私有方法 "
+                    "public=" +
+                    std::to_string(decl_has_public) + " stub=" +
+                    std::to_string(decl_public_is_stub) + " private=" +
                     std::to_string(decl_has_private) + " own=" +
                     std::to_string(decl_has_own));
     }
@@ -2364,6 +2367,140 @@ Status test_t2e_module_decls() {
         remove_directory_tree(directory);
         return fail("module_decls: 模块记录数不符 full=" + full.out +
                     " decl=" + decl.out);
+    }
+    remove_directory_tree(directory);
+    return {};
+}
+
+// t2e --module-decls 往返（原始 main_fix.e 形态）：依赖模块的公开接口
+// （方法/类型/全局/常量/DLL）必须以 19B 声明桩 + 0x0C 区间写入消费者 `.e`，
+// 不得 strip 掉；`check` rc=0。见 docs/reference/t2e-roundtrip-ide.md。
+Status test_t2e_module_decls_public_surface() {
+    const std::string directory = w13b_make_directory();
+    if (directory.empty()) return fail("decl_surface: 无法创建临时目录");
+    const std::string module_project = common::path_join(directory, "md");
+    const std::string module_ec = common::path_join(directory, "md.ec");
+    const std::string module_config =
+        "{\"程序类型\":1000,\"名称\":\"md\",\"版本\":{\"主版本\":0,"
+        "\"次版本\":1},\"支持库\":[\"krnln\"],\"模块\":[]}";
+    const std::string module_code =
+        ".版本 2\n"
+        ".支持库 krnln\n"
+        ".程序集 md, , 模块\n"
+        ".子程序 _启动子程序, 整数型\n"
+        "    返回 (0)\n"
+        ".子程序 公开加, 整数型, 公开\n"
+        ".参数 a, 整数型\n"
+        "    返回 (a)\n"
+        ".子程序 私有乘, 整数型\n"
+        ".参数 x, 整数型\n"
+        "    返回 (x)\n";
+    if (auto status = w13b_write_project(
+            module_project,
+            {{"配置.config.json", module_config},
+             {"代码/md.static.e.txt", module_code},
+             {"全局变量.e.txt",
+              ".版本 2\n\n.全局变量 g_pub, 整数型, 公开\n"
+              ".全局变量 g_priv, 整数型\n"},
+             {"常量.e.txt",
+              ".版本 2\n\n.常量 K_PUB, 42, 公开\n.常量 K_PRIV, 7\n"},
+             {"自定义类型.e.txt",
+              ".版本 2\n\n.数据类型 T_PUB, 公开\n.成员 a, 整数型\n"
+              ".数据类型 T_PRIV\n.成员 b, 整数型\n"},
+             {"DLL.e.txt",
+              ".版本 2\n\n.DLL命令 API_PUB, 整数型, \"kernel32\", "
+              "\"GetTickCount\", 公开\n"}});
+        !status.ok()) {
+        remove_directory_tree(directory);
+        return status;
+    }
+    const CliResult module_build = run_cli({"ec", module_project, module_ec});
+    if (module_build.code != 0 || !common::path_exists(module_ec)) {
+        remove_directory_tree(directory);
+        return fail("decl_surface: 生成依赖 .ec 失败: " + module_build.err);
+    }
+
+    const std::string consumer = common::path_join(directory, "cons");
+    const std::string consumer_config =
+        "{\"程序类型\":1,\"名称\":\"cons\",\"版本\":{\"主版本\":0,"
+        "\"次版本\":1},\"支持库\":[\"krnln\"],\"模块\":[\"md.ec\"]}";
+    const std::string consumer_code =
+        ".版本 2\n"
+        ".支持库 krnln\n"
+        ".程序集 main, , 消费工程\n"
+        ".子程序 _启动子程序, 整数型\n"
+        ".局部变量 r, 整数型\n"
+        "    r ＝ 公开加 (1)\n"
+        "    返回 (r)\n";
+    if (auto status = w13b_write_project(
+            consumer, {{"配置.config.json", consumer_config},
+                       {"代码/main.static.e.txt", consumer_code}});
+        !status.ok()) {
+        remove_directory_tree(directory);
+        return status;
+    }
+    if (auto status =
+            w6b_copy_file(module_ec, common::path_join(consumer, "md.ec"));
+        !status.ok()) {
+        remove_directory_tree(directory);
+        return status;
+    }
+
+    const std::string out_e = common::path_join(directory, "cons_decl.e");
+    const CliResult t2e =
+        run_cli({"t2e", consumer, out_e, "--module-decls"});
+    if (t2e.code != 0) {
+        remove_directory_tree(directory);
+        return fail("decl_surface: t2e rc=" + std::to_string(t2e.code) +
+                    " " + t2e.err);
+    }
+    // 结构断言：模块公开方法/类型/全局/常量/DLL 均写入，私有符号不写入。
+    const CliResult info = run_cli({"info", "--verbose", out_e});
+    if (info.code != 0) {
+        remove_directory_tree(directory);
+        return fail("decl_surface: info 失败");
+    }
+    const auto has = [&info](std::string_view needle) {
+        return info.out.find(needle) != std::string::npos;
+    };
+    bool public_stub_19b = false;
+    std::size_t line_start = 0;
+    while (line_start < info.out.size()) {
+        const std::size_t line_end = info.out.find('\n', line_start);
+        const std::string_view line(
+            info.out.data() + line_start,
+            (line_end == std::string::npos ? info.out.size() : line_end) -
+                line_start);
+        if (line.rfind("method\t", 0) == 0 &&
+            line.find("\t公开加\t") != std::string_view::npos) {
+            // 19B 声明桩：最后一段长度 = 19（`6A ... 3601`）。
+            public_stub_19b = line.size() >= 3 &&
+                              line.substr(line.size() - 3) == "\t19";
+        }
+        if (line_end == std::string::npos) break;
+        line_start = line_end + 1;
+    }
+    const bool ok = public_stub_19b && has("types=1") &&
+                    has("globals=1") && has("constants=1") &&
+                    has("dlls=1") && has("0x04") && has("0x41") &&
+                    has("0x05") && has("0x0A") && has("0x18");
+    if (!ok) {
+        remove_directory_tree(directory);
+        return fail("decl_surface: 声明桩/0x0C 区间不符 stub19=" +
+                    std::to_string(public_stub_19b) + " info=" + info.out);
+    }
+    if (info.out.find("私有乘") != std::string::npos ||
+        info.out.find("T_PRIV") != std::string::npos ||
+        info.out.find("g_priv") != std::string::npos ||
+        info.out.find("K_PRIV") != std::string::npos) {
+        remove_directory_tree(directory);
+        return fail("decl_surface: 私有符号泄漏");
+    }
+    const CliResult check = run_cli({"check", out_e});
+    if (check.code != 0 ||
+        check.out.find("errors=0") == std::string::npos) {
+        remove_directory_tree(directory);
+        return fail("decl_surface: check 非 0: " + check.out);
     }
     remove_directory_tree(directory);
     return {};
@@ -7611,6 +7748,8 @@ constexpr TestCase kC25Tests[] = {
 constexpr TestCase kW6BTests[] = {
     {"modules", TestGroup::kEmit, &test_w6b_modules, true},
     {"module_decls", TestGroup::kEmit, &test_t2e_module_decls},
+    {"module_decls_public_surface", TestGroup::kEmit,
+     &test_t2e_module_decls_public_surface},
     // 批 B：模块 UI 安全填充 + 表达式位置 `载入`。
     {"module_ui_classify", TestGroup::kAst, &test_b7_module_ui_classify},
     {"startup_window_expr_load", TestGroup::kAst,
