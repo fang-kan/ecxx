@@ -490,9 +490,12 @@ CommandPlan make_compile_plan(const std::wstring& ecxx,
     if (ecxx.empty()) return make_error(kEcxxMissing);
     const bool is_directory = target.kind == TargetKind::Directory;
     if (kind == CompileKind::Epk) {
-        // epk 输入为模块工程目录或 .ec 文件。
-        if (target.kind != TargetKind::EcFile && !is_directory) {
-            return make_error(L"EPK 只接受模块工程目录或 .ec 文件。");
+        // epk 输入为模块 .e 文件、模块工程目录或 .ec 文件。程序类型（易模块
+        // 1000）校验交给 CLI：`ecxx epk` 对非模块 .e 报 EXE_MODULE_PROJECT。
+        if (target.kind != TargetKind::EFile &&
+            target.kind != TargetKind::EcFile && !is_directory) {
+            return make_error(
+                L"EPK 只接受易模块 `.e`、模块工程目录或 `.ec` 文件。");
         }
     } else if (target.kind != TargetKind::EFile && !is_directory) {
         return make_error(L"编译只接受 .e 文件或文本工程目录。");

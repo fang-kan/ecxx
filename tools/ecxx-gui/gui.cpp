@@ -257,8 +257,9 @@ std::wstring compile_zone_detail(const AppState& state) {
             return L"拖入模块 .e 文件或工程目录；调用 ecxx ec，"
                    L".e 输出同目录 <词干>.ec，目录输出上层 <目录名>.ec";
         case 3:
-            return L"拖入模块工程目录或 .ec 文件；调用 ecxx epk，"
-                   L"输出同目录/上层 <名>.epk，并写出声明 .ec";
+            return L"拖入模块 .e 文件、模块工程目录或 .ec 文件；"
+                   L"调用 ecxx epk，输出同目录/上层 <名>.epk，"
+                   L"并写出声明 .ec";
         default:
             return L"拖入 .e 文件或文本工程目录；.e 输出同目录 <词干>.exe，"
                    L"目录输出上层 <目录名>.exe";
@@ -730,7 +731,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam,
             }
             append_log(*state,
                        L"拖放规则：① 仅 .e 文件；② 仅文本工程目录；"
-                       L"③ .e 文件 / 工程目录（EPK 也接受 .ec）；"
+                       L"③ .e 文件 / 工程目录（EPK 也接受模块 .e、.ec）；"
                        L"④ .e 文件 / 文本工程目录。\r\n");
             return 0;
         }

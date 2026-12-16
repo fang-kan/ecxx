@@ -602,9 +602,33 @@ void test_plans(TestRunner& runner) {
         make_compile_plan(ecxx, project, CompileKind::Epk);
     runner.expect_true(epk_dir.ok, L"计划：EPK 接受工程目录",
                        epk_dir.error);
-    const CommandPlan epk_bad =
+    if (epk_dir.ok) {
+        runner.expect_eq(epk_dir.args[2],
+                         L"C:\\work\\我的 工程.epk",
+                         L"计划：EPK 目录输出到上层");
+    }
+    // EPK 接受易模块 .e 文件：程序类型（1000）校验交给 CLI，GUI 只做规划。
+    const CommandPlan epk_e =
         make_compile_plan(ecxx, e_file, CompileKind::Epk);
-    runner.expect_true(!epk_bad.ok, L"计划：EPK 拒绝 .e 文件");
+    runner.expect_true(epk_e.ok, L"计划：EPK 接受 .e 文件", epk_e.error);
+    if (epk_e.ok) {
+        runner.expect_eq(epk_e.args[0], L"epk", L"计划：EPK .e 子命令");
+        runner.expect_eq(epk_e.args[1], e_file.path,
+                         L"计划：EPK .e 输入路径");
+        runner.expect_eq(epk_e.args[2], L"C:\\work\\我的 工程\\hello.epk",
+                         L"计划：EPK .e 输出同目录");
+        runner.expect_eq(epk_e.output_path,
+                         L"C:\\work\\我的 工程\\hello.epk",
+                         L"计划：EPK .e 预设输出路径");
+        runner.expect_eq(epk_e.working_dir, L"C:\\work\\我的 工程",
+                         L"计划：EPK .e 工作目录为父目录");
+        runner.expect_true(
+            epk_e.command_line.find(
+                L"epk \"C:\\work\\我的 工程\\hello.e\" "
+                L"\"C:\\work\\我的 工程\\hello.epk\"") !=
+                std::wstring::npos,
+            L"计划：EPK .e 命令行含 epk 输入/输出");
+    }
 
     const CommandPlan exe_bad =
         make_compile_plan(ecxx, ec_file, CompileKind::Exe);
