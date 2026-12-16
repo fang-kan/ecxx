@@ -1435,10 +1435,12 @@ bool resolve_manifest_resource_path(std::string_view project_dir,
     std::size_t begin = 0;
     while (begin <= normalized.size()) {
         const std::size_t end = normalized.find('/', begin);
+        // 必须显式构造 string_view 再 substr：`normalized` 是 std::string，
+        // 其 substr 返回临时 std::string，直接绑到 string_view 会悬空。
         const std::string_view part =
-            normalized.substr(begin, end == std::string::npos
-                                          ? std::string::npos
-                                          : end - begin);
+            std::string_view(normalized).substr(begin, end == std::string::npos
+                                                           ? std::string::npos
+                                                           : end - begin);
         if (!part.empty()) {
             if (part == "." || part == "..") {
                 error = "file 包含非法路径段: " + normalized;

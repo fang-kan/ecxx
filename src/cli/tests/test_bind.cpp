@@ -6344,6 +6344,138 @@ Status test_r17_subptr_rebind() {
     return {};
 }
 
+// 用户决策（2026-12-16）：`.e` 里能确定目标的旧 TAG 不报错。`ec`（易模块
+// 输出，程序类型 1000）允许把 0x500 旧方法 TAG 回绑到“唯一同名 + 签名
+// 匹配 + TAG 落在 0x0C 模块记录空间”的 19B 声明桩；check/exe 保持拒绝
+// （非模块工程回绑到无实现体桩会发射空调用）。ECL 实测 `main_fix.e`
+// 原始字节 rc=0。
+Status test_module_stub_rebind_only_for_ec() {
+    // 0x0C 记录空间 0x0408755E:941 覆盖声明桩 TAG 0x04087686。
+    model::ModuleInfo info;
+    model::ModuleRecord record;
+    record.name = "电子口岸开放平台类";
+    record.spaces.push_back(model::ModuleSpace{0x0408755Eu, 941u});
+    info.modules.modules.push_back(record);
+    model::ModuleInfoScope scope(&info);
+
+    struct Built {
+        ast::Program program;
+        ast::RefId call_ref = 0;
+    };
+    // stub_count = 1：唯一同名声明桩；= 2：同名多桩（歧义）。
+    const auto build = [](int stub_count) {
+        Built out;
+        ast::AstBuilder builder(out.program.arena);
+        const ast::StringId name = builder.intern("初始化_数据库");
+        // 形参 2（可空标志 0），调用实参 2 个 → 签名匹配。
+        const std::uint32_t param_begin =
+            static_cast<std::uint32_t>(out.program.vars.size());
+        for (int i = 0; i < 2; ++i) {
+            ast::VarDecl param;
+            param.tag = 0x25001000u + static_cast<std::uint32_t>(i);
+            param.type = bind::kTypeInt;
+            param.name = builder.intern("p");
+            param.flags = 0;
+            out.program.vars.push_back(param);
+        }
+        for (int i = 0; i < stub_count; ++i) {
+            ast::Stmt empty;
+            empty.kind = ast::StmtKind::Empty;
+            const ast::StmtId empty_id = builder.add_stmt(empty);
+            ast::Stmt block;
+            block.kind = ast::StmtKind::Block;
+            block.kids = builder.add_stmt_children(
+                std::span<const ast::StmtId>(&empty_id, 1));
+            const ast::StmtId block_id = builder.add_stmt(block);
+            ast::Method stub;
+            stub.name = name;
+            stub.tag = 0x04087686u + static_cast<std::uint32_t>(i);
+            stub.params = {param_begin, 2};
+            stub.body = block_id;
+            // 19B 声明桩：code_len=19、六段空。
+            stub.extra.code_len = 19;
+            out.program.methods.push_back(stub);
+        }
+        // 调用者：旧 TAG 0x040860F5 + 0x500 名字，实参 2 个。
+        ast::Ref call;
+        call.kind = ast::RefKind::Module;
+        call.tag = 0x040860F5u;
+        call.lib = 0xFFFEu;
+        call.bound = 1;
+        call.symbol_named = 1;
+        call.name = name;
+        out.call_ref = builder.add_ref(call);
+        ast::ExprId args[2] = {0, 0};
+        for (int i = 0; i < 2; ++i) {
+            ast::Expr literal;
+            literal.kind = ast::ExprKind::Literal;
+            literal.lit_kind = static_cast<std::uint8_t>(ast::LitKind::Int);
+            literal.value = static_cast<std::uint64_t>(i);
+            args[i] = builder.add_expr(literal);
+        }
+        ast::Stmt call_stmt;
+        call_stmt.kind = ast::StmtKind::CallStmt;
+        call_stmt.ref = out.call_ref;
+        call_stmt.expr_a = 0;
+        call_stmt.kids = builder.add_expr_children(
+            std::span<const ast::ExprId>(args, 2));
+        const ast::StmtId call_id = builder.add_stmt(call_stmt);
+        ast::Stmt block;
+        block.kind = ast::StmtKind::Block;
+        block.kids = builder.add_stmt_children(
+            std::span<const ast::StmtId>(&call_id, 1));
+        const ast::StmtId block_id = builder.add_stmt(block);
+        ast::Method caller;
+        caller.name = builder.intern("调用者");
+        caller.tag = 0x04000001u;
+        caller.body = block_id;
+        out.program.methods.push_back(caller);
+        return out;
+    };
+    // 1) 默认（check/exe）：不改写，保持 Module + symbol_named。
+    {
+        Built built = build(1);
+        bind::resolve_symbol_name_refs(built.program);
+        const ast::Ref& ref =
+            built.program.arena.refs[built.call_ref - 1];
+        if (ref.kind != ast::RefKind::Module || ref.symbol_named == 0 ||
+            ref.tag != 0x040860F5u) {
+            return fail(
+                "module_stub_rebind: 默认不应改写（check/exe 保持旧 TAG）");
+        }
+    }
+    // 2) ec：唯一同名 + 签名匹配 + TAG 在记录空间 → 回绑到声明桩。
+    {
+        Built built = build(1);
+        const bind::SymbolNameRebindStats stats =
+            bind::resolve_symbol_name_refs(built.program, nullptr, true);
+        const ast::Ref& ref =
+            built.program.arena.refs[built.call_ref - 1];
+        if (ref.kind != ast::RefKind::Method || ref.tag != 0x04087686u ||
+            ref.symbol_named != 0) {
+            return fail("module_stub_rebind: ec 未回绑到声明桩 kind=" +
+                        std::to_string(static_cast<int>(ref.kind)) +
+                        " tag=" + std::to_string(ref.tag) +
+                        " named=" + std::to_string(ref.symbol_named));
+        }
+        if (stats.module_method_refs != 1) {
+            return fail("module_stub_rebind: 回绑计数不符 " +
+                        std::to_string(stats.module_method_refs));
+        }
+    }
+    // 3) ec + 两个同名声明桩：目标不唯一，仍不改写。
+    {
+        Built built = build(2);
+        bind::resolve_symbol_name_refs(built.program, nullptr, true);
+        const ast::Ref& ref =
+            built.program.arena.refs[built.call_ref - 1];
+        if (ref.kind != ast::RefKind::Module || ref.symbol_named == 0) {
+            return fail("module_stub_rebind: 多同名桩不应改写");
+        }
+    }
+    return {};
+}
+
 // ---------- C27-2：变量声明类型码 0 = 整数型（ECL 10044） ----------
 //
 // mcons2 等价夹具：t2e 把 `.程序集 子2` 写在 main（非 *.class.e.txt）时按平坦
@@ -7812,6 +7944,191 @@ Status test_dll_call_strict_signature() {
         run(built, {0x0A020011u, 0x0A020012u}, &diags);
         if (!has_code(diags, bind::diagnostic_code_ambiguous())) {
             return fail("dll-call strict: 多匹配应报 BIND_AMBIGUOUS");
+        }
+    }
+    return {};
+}
+
+// 用户决策（2026-12-16）：易模块工程（程序类型 1000）导入的依赖模块各自
+// 公开的同名 DLL 命令不属于本工程重复声明。模块导入判据（0x4 导入标记 /
+// 0x0C 记录区间 / preserved_tags）在**任何**工程类型下都豁免；本地同名
+// 两条照报 10131。ECL 实测 `main_fix.e`（12 个 0x0C 依赖模块）接受两个
+// 依赖模块各自公开的同名 `CoInitialize`/`CoUninitialize`（rc=0）。
+Status test_module_project_imported_dll_same_name_ok() {
+    model::ModuleInfo info;
+    for (const auto& [module_name, space] :
+         {std::pair<const char*, std::uint32_t>{"精易模块", 0x0A07E410u},
+          std::pair<const char*, std::uint32_t>{"鱼刺类_HTTP",
+                                                0x0A07FB9Fu}}) {
+        model::ModuleRecord record;
+        record.name = module_name;
+        record.spaces.push_back(model::ModuleSpace{space, 0x1000u});
+        info.modules.modules.push_back(record);
+    }
+    model::ModuleInfoScope scope(&info);
+    ast::Program program;
+    ast::AstBuilder builder(program.arena);
+    const ast::StringId name = builder.intern("CoInitialize");
+    for (const std::uint32_t tag : {0x0A07E410u + 601u, 0x0A07FB9Fu + 3u}) {
+        ast::DllDecl dll;
+        dll.name = name;
+        dll.tag = tag;
+        dll.flag = model::kDllImportFlag;
+        dll.ret_type = bind::kTypeInt;
+        dll.dll_name = builder.intern("ole32.dll");
+        dll.func_name = name;
+        program.dlls.push_back(dll);
+    }
+    bind::BindOptions options;
+    options.source_name = "main_fix.e";
+    options.module_project = true;
+    options.load_library_metadata = false;
+    auto checked = bind::check_bound_program(program, options);
+    if (!checked.ok()) {
+        return fail("module_project imported dll: " +
+                    checked.status().to_string());
+    }
+    if (checked.value().count("ECL_10131") != 0 ||
+        checked.value().stats.errors != 0) {
+        return fail(
+            "module_project imported dll: 依赖模块同名 DLL 不应报 10131 "
+            "detail=" +
+            c26_detail(checked.value()));
+    }
+    return {};
+}
+
+// 同上：模块工程**自身源码**声明的两条同名 DLL（无 0x4 导入标记、TAG
+// 不在任何依赖记录区间）仍是本地声明，本地同名两条照报 10131。
+Status test_module_project_local_dll_duplicate_reports() {
+    model::ModuleInfo info;
+    for (const auto& [module_name, space] :
+         {std::pair<const char*, std::uint32_t>{"精易模块", 0x0A07E410u},
+          std::pair<const char*, std::uint32_t>{"鱼刺类_HTTP",
+                                                0x0A07FB9Fu}}) {
+        model::ModuleRecord record;
+        record.name = module_name;
+        record.spaces.push_back(model::ModuleSpace{space, 0x1000u});
+        info.modules.modules.push_back(record);
+    }
+    model::ModuleInfoScope scope(&info);
+    ast::Program program;
+    ast::AstBuilder builder(program.arena);
+    const ast::StringId name = builder.intern("CoInitialize");
+    for (const std::uint32_t tag : {0x0A010001u, 0x0A010002u}) {
+        ast::DllDecl dll;
+        dll.name = name;
+        dll.tag = tag;
+        dll.flag = 0;
+        dll.ret_type = bind::kTypeInt;
+        dll.dll_name = builder.intern("ole32.dll");
+        dll.func_name = name;
+        program.dlls.push_back(dll);
+    }
+    bind::BindOptions options;
+    options.source_name = "local_dup.e";
+    options.module_project = true;
+    options.load_library_metadata = false;
+    auto checked = bind::check_bound_program(program, options);
+    if (!checked.ok()) {
+        return fail("module_project local dll dup: " +
+                    checked.status().to_string());
+    }
+    if (checked.value().count("ECL_10131") != 1 ||
+        checked.value().stats.errors != 1) {
+        return fail(
+            "module_project local dll dup: 本地同名两条应报 1×ECL_10131 "
+            "detail=" +
+            c26_detail(checked.value()));
+    }
+    return {};
+}
+
+// 用户补充（2026-12-16）：模块导入同名 DLL 的**调用侧**语义——
+//   - 文本工程（无 TAG、按名解析）多个同签名候选无法唯一确定 → 报歧义；
+//   - `.e`（TAG 已绑定）同一调用 → 正常绑定，不报错。
+Status test_module_imported_dll_call_ambiguous() {
+    struct Built {
+        ast::Program program;
+        ast::RefId call_ref = 0;
+    };
+    const auto build = [](bool tag_bound) {
+        Built out;
+        ast::AstBuilder builder(out.program.arena);
+        const ast::StringId name = builder.intern("CoInitialize");
+        for (const std::uint32_t tag : {0x0A07E410u + 601u,
+                                        0x0A07FB9Fu + 3u}) {
+            ast::DllDecl dll;
+            dll.name = name;
+            dll.tag = tag;
+            dll.flag = model::kDllImportFlag;
+            dll.ret_type = bind::kTypeInt;
+            dll.dll_name = builder.intern("ole32.dll");
+            dll.func_name = name;
+            out.program.dlls.push_back(dll);
+        }
+        ast::Ref call;
+        call.kind = tag_bound ? ast::RefKind::Dll : ast::RefKind::Method;
+        call.name = name;
+        call.lib = 0xFFFEu;
+        // `.e`：实际 TAG 已由官方编译器/parse_e 写入，绑定阶段跳过。
+        call.bound = tag_bound ? 1u : 0u;
+        call.tag = tag_bound ? 0x0A07E410u + 601u : 0u;
+        out.call_ref = builder.add_ref(call);
+        ast::Stmt call_stmt;
+        call_stmt.kind = ast::StmtKind::CallStmt;
+        call_stmt.ref = out.call_ref;
+        const ast::StmtId call_id = builder.add_stmt(call_stmt);
+        ast::Stmt block;
+        block.kind = ast::StmtKind::Block;
+        block.kids = builder.add_stmt_children(
+            std::span<const ast::StmtId>(&call_id, 1));
+        ast::Method method;
+        method.name = builder.intern("测试子程序");
+        method.tag = 0x04000001u;
+        method.body = builder.add_stmt(block);
+        out.program.methods.push_back(method);
+        return out;
+    };
+    const std::vector<std::uint32_t> tags = {0x0A07E410u + 601u,
+                                             0x0A07FB9Fu + 3u};
+    const auto run = [&](Built& built, std::string_view source_name,
+                         bool trust_tag_refs) {
+        bind::BindOptions options;
+        options.source_name = std::string(source_name);
+        options.trust_tag_refs = trust_tag_refs;
+        options.preserved_tags = tags;
+        options.load_library_metadata = false;
+        return bind::bind_program(built.program, options);
+    };
+    // 1) 文本工程：无 TAG，两条同签名候选 → BIND_AMBIGUOUS。
+    {
+        Built built = build(false);
+        auto bound = run(built, "", false);
+        if (!bound.ok()) {
+            return fail("module imported dll call txt: " +
+                        bound.status().to_string());
+        }
+        const bool ambiguous =
+            bound.value().count(bind::diagnostic_code_ambiguous()) != 0;
+        if (!ambiguous || bound.value().stats.errors == 0) {
+            return fail(
+                "module imported dll call txt: 同签名多候选应报歧义 detail=" +
+                c26_detail(bound.value()));
+        }
+    }
+    // 2) `.e`：TAG 已绑定 → 正常绑定，不报错。
+    {
+        Built built = build(true);
+        auto bound = run(built, "module_imported_call.e", true);
+        if (!bound.ok()) {
+            return fail("module imported dll call e: " +
+                        bound.status().to_string());
+        }
+        if (bound.value().stats.errors != 0) {
+            return fail(
+                "module imported dll call e: TAG 已绑定不应报错 detail=" +
+                c26_detail(bound.value()));
         }
     }
     return {};
@@ -14763,6 +15080,10 @@ constexpr TestCase kW10DTests[] = {
      &test_r14_tag_bind_duplicate_tag_still_ambiguous},
     // R17-2：模块 SubPtr 旧 TAG 按名唯一回绑（保持 kind/bound）。
     {"r17_subptr_rebind", TestGroup::kEmit, &test_r17_subptr_rebind},
+    // 用户决策（2026-12-16）：`ec` 模块工程允许把 0x500 旧方法 TAG 回绑到
+    // 0x0C 记录区间内的 19B 声明桩（目标可确定）；check/exe 保持拒绝。
+    {"module_stub_rebind_only_for_ec", TestGroup::kEmit,
+     &test_module_stub_rebind_only_for_ec},
     // C27-2：变量声明类型码 0 按 ECL 视为整数型（10044 保真）与负例。
     {"c27_type_zero_int_10044", TestGroup::kEmit,
      &test_c27_type_zero_int_10044},
@@ -14840,6 +15161,16 @@ constexpr TestCase kW10DTests[] = {
     // 多同名 DLL 按签名唯一选择/歧义/参数错误。
     {"dll_call_strict_signature", TestGroup::kEmit,
      &test_dll_call_strict_signature},
+    // 用户决策（2026-12-16）：易模块工程导入的依赖模块同名 DLL 不属于
+    // 本工程重复（ECL `main_fix.e` 接受）；本地同名两条照报 10131。
+    {"module_project_imported_dll_same_name_ok", TestGroup::kEmit,
+     &test_module_project_imported_dll_same_name_ok},
+    {"module_project_local_dll_duplicate_reports", TestGroup::kEmit,
+     &test_module_project_local_dll_duplicate_reports},
+    // 用户补充（2026-12-16）：模块导入同名 DLL 的调用侧——文本工程按名
+    // 多候选报歧义；`.e` TAG 已绑定正常放行。
+    {"module_imported_dll_call_ambiguous", TestGroup::kEmit,
+     &test_module_imported_dll_call_ambiguous},
     {"b104_duplicate_type_code_10129", TestGroup::kEmit,
      &test_b104_duplicate_type_code_10129},
     // B100-R8 Q4：模块导入的同名同签名多候选绑定第一个（本地仍报歧义）。

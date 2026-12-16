@@ -1832,7 +1832,8 @@ int ec_command(CommandContext& context) {
     // 内存 AST；`.ec` 依旧不写 0x500（ECL 模块 `.ec` 也不含该段）。
     {
         const bind::SymbolNameRebindStats rebound =
-            bind::resolve_symbol_name_refs(program);
+            bind::resolve_symbol_name_refs(program, nullptr,
+                                           /*allow_module_stub_rebind=*/true);
         for (const std::string& warning : rebound.warnings) {
             context.err << kProgramName << ": ec: warning: " << warning
                         << "\n";

@@ -1084,14 +1084,16 @@ private:
         //   - 0x0C 模块记录区间声明桩（模块导出，公开/私有都不算本地）；
         //   - 模块导入标记 `model::kDllImportFlag`（0x4）；
         //   - `preserved_tags` / 导入来源 TAG（导入器分配的克隆）。
-        // 例外：模块工程自身编译（`module_project`）时，其源码声明是本工程
-        // 本地声明，模块内判重照常进行。
+        // 模块工程自身编译（`module_project`）时，其**源码**声明的 DLL
+        // 天然是本地声明（无 0x4、TAG 在依赖记录区间外），本地同名两条
+        // 照报 10131；模块导入声明在**任何**工程类型下都按上述判据豁免，
+        // 不得因 `module_project` 把依赖模块各自公开的同名 DLL 误判为
+        // 本工程重复（用户 2026-12-16 决策，ECL 实测 `main_fix.e` 接受）。
         const bool module_project = options.module_project;
         const auto dll_in_global_namespace = [&](const ast::DllDecl& dll) {
             const std::string name = text_of(p, dll.name);
             if (name.empty()) return false;
             if (is_hidden_internal_name(name)) return false;
-            if (module_project) return true;
             if (dll.tag != 0 && tag_in_module_record_space(dll.tag)) {
                 return false;
             }

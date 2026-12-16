@@ -334,9 +334,14 @@ ConstantRecoveryReport recover_missing_constants(
 // 只重写 exe/check 的合并 AST，不写回 `.e`/txt。
 // skip_method_tags：调用方已知其引用已无 symbol_named（模块导入克隆体），
 // 阶段 1 的变量按名回绑对这些方法为空转，可直接跳过（不影响回绑结果）。
+// allow_module_stub_rebind：`ec`（易模块输出，程序类型 1000）专用。开启时
+// 允许把 0x500 旧 TAG 回绑到“唯一同名 + 签名匹配 + TAG 落在 0x0C 模块记录
+// 空间”的 19B 声明桩（目标可确定，`.ec` 只记录引用、由消费者经依赖模块
+// 解析）。check/exe 必须保持 false：非模块工程回绑到无实现体桩会发射空调用。
 SymbolNameRebindStats resolve_symbol_name_refs(
     ast::Program& program,
-    const std::unordered_set<std::uint32_t>* skip_method_tags = nullptr);
+    const std::unordered_set<std::uint32_t>* skip_method_tags = nullptr,
+    bool allow_module_stub_rebind = false);
 
 // 文本工程专用：bind 完成后归一化 `窗口X.程序集成员` 为直接变量引用。
 // txt 通路 bind 早于 `text::assign_window_tags`（窗口 self_tag 仍是 0），

@@ -1735,6 +1735,63 @@ Status test_resource_manifest_autotext() {
     return {};
 }
 
+// 清单 file 为较长、中英混合的路径（单个路径段 >SSO）：路径解析必须正确，
+// 不得因 `std::string::substr` 临时对象悬空而读到垃圾字节并静默 rc=3。
+Status test_resource_manifest_long_cjk_path() {
+    const std::string directory = w13b_make_directory();
+    if (directory.empty()) return fail("资源长路径: 无法创建临时目录");
+    // 资源名 + 英文混排，UTF-8 长度远超 SSO（15B），触发堆分配临时串。
+    const std::string relative_file =
+        "资源/资源说明文档_混合English_文件名很长.txt";
+    const std::string manifest =
+        "{\"schema\":\"ecxx-resources/1\",\"resources\":{"
+        "\"说明\":{\"file\":\"" + relative_file +
+        "\",\"kind\":\"text\",\"encoding\":\"utf-8\"}}}";
+    const std::vector<std::pair<std::string, std::string>> files = {
+        {"配置.config.json",
+         "{\"程序类型\":1,\"名称\":\"res\",\"支持库\":[\"krnln\"]}"},
+        {"常量.e.txt", ".版本 2\n\n"},
+        {"代码/main.e.txt",
+         ".版本 2\n"
+         ".支持库 krnln\n"
+         ".程序集 main, , 资源长路径\n"
+         ".子程序 _启动子程序, 整数型\n"
+         "    返回 (0)\n"},
+        {relative_file, "长路径资源内容"},
+        {"资源/资源.desc.json", manifest},
+    };
+    if (auto status = w13b_write_project(directory, files); !status.ok()) {
+        remove_directory_tree(directory);
+        return fail("资源长路径: 写工程失败");
+    }
+    text::ParseTxtOptions options;
+    auto parsed = text::parse_txt(directory, options);
+    if (!parsed.ok()) {
+        remove_directory_tree(directory);
+        return fail("资源长路径: parse_txt 失败: " +
+                    parsed.status().to_string());
+    }
+    const ast::Program& program = parsed.value().program;
+    if (program.consts.size() != 1) {
+        remove_directory_tree(directory);
+        return fail("资源长路径: 应只合成一个常量");
+    }
+    const ast::ConstDecl& decl = program.consts.front();
+    const bool fields_ok =
+        decl.kind == ast::LitKind::Text &&
+        (decl.flags & 0x10u) != 0 &&
+        ast::string_at(program, decl.name) == "说明" &&
+        ast::string_at(program, decl.text) == "长路径资源内容";
+    const CliResult checked = run_cli({"check", directory});
+    remove_directory_tree(directory);
+    if (!fields_ok) return fail("资源长路径: 常量名/kind/值不符");
+    if (checked.code != 0) {
+        return fail("资源长路径: check 期望 rc=0，实际 " +
+                    std::to_string(checked.code) + " err=" + checked.err);
+    }
+    return {};
+}
+
 // 无清单：不同目录的 `x.bin` 推导出同名常量必须报错。
 Status test_resource_autosynth_collision() {
     const std::string directory = w13b_make_directory();
@@ -11106,6 +11163,8 @@ constexpr TestCase kW13BTests[] = {
      &test_resource_manifest_whitelist},
     {"resource_manifest_autotext", TestGroup::kEmit,
      &test_resource_manifest_autotext},
+    {"resource_manifest_long_cjk_path", TestGroup::kEmit,
+     &test_resource_manifest_long_cjk_path},
     {"resource_autosynth_collision", TestGroup::kEmit,
      &test_resource_autosynth_collision},
     {"strict_module_sha", TestGroup::kEmit, &test_strict_module_sha_verify},

@@ -3713,7 +3713,7 @@ public:
             methods_by_name,
         const std::unordered_map<std::uint32_t, std::uint32_t>& method_ret,
         const std::unordered_map<std::uint32_t, std::uint32_t>& class_base,
-        SymbolNameRebindStats& stats)
+        SymbolNameRebindStats& stats, bool allow_module_stub_rebind = false)
         : ast::RecursiveVisitor(program),
           program_(program),
           var_type_(var_type),
@@ -3721,6 +3721,7 @@ public:
           methods_by_name_(methods_by_name),
           method_ret_by_tag_(method_ret),
           class_base_(class_base),
+          allow_module_stub_rebind_(allow_module_stub_rebind),
           stats_(stats) {}
 
     void enter_stmt(ast::StmtId, const ast::Stmt& stmt) override {
@@ -4046,8 +4047,28 @@ private:
             }
             return;
         }
-        // impl_hits == 0：所有候选都是无实现体的声明桩。唯一候选给专用
-        // 诊断；多个则按歧义报告（仍不能静默绑定）。
+        // impl_hits == 0：所有候选都是无实现体的声明桩。`ec` 模块工程
+        // （allow_module_stub_rebind_）下，若目标唯一、签名匹配且 TAG 落在
+        // 0x0C 模块记录空间，则目标可确定：回绑到该声明桩 TAG（`.ec` 只
+        // 记录引用，由消费者经依赖模块解析）。check/exe 保持拒绝，避免
+        // 非模块工程回绑到无实现体桩后发射空调用。
+        if (allow_module_stub_rebind_ && hits == 1 && first_any != nullptr &&
+            tag_in_module_record_space(first_any->tag) &&
+            signature_matches(*first_any, shape.args)) {
+            if (symbol_rebind_debug_enabled()) {
+                std::fprintf(stderr,
+                             "debug-symbol-rebind-stub: old=0x%08X "
+                             "new=0x%08X name=\"%s\"\n",
+                             ref.tag, first_any->tag,
+                             text_of(program_, ref.name).c_str());
+            }
+            ref.kind = ast::RefKind::Method;
+            ref.tag = first_any->tag;
+            ref.symbol_named = 0;
+            ++stats_.module_method_refs;
+            return;
+        }
+        // 唯一候选给专用诊断；多个则按歧义报告（仍不能静默绑定）。
         if (hits == 1 && first_any != nullptr) {
             if (first_report(id)) {
                 ++stats_.unimplemented_module_refs;
@@ -4098,6 +4119,8 @@ private:
         methods_by_name_;
     const std::unordered_map<std::uint32_t, std::uint32_t>& method_ret_by_tag_;
     const std::unordered_map<std::uint32_t, std::uint32_t>& class_base_;
+    // `ec` 模块工程专用：允许回绑到 0x0C 记录区间内的 19B 声明桩。
+    const bool allow_module_stub_rebind_ = false;
     std::unordered_set<ast::RefId> reported_;
     SymbolNameRebindStats& stats_;
 };
@@ -4555,7 +4578,8 @@ using namespace bind_detail;
 
 SymbolNameRebindStats resolve_symbol_name_refs(
     ast::Program& program,
-    const std::unordered_set<std::uint32_t>* skip_method_tags) {
+    const std::unordered_set<std::uint32_t>* skip_method_tags,
+    bool allow_module_stub_rebind) {
     SymbolNameRebindStats stats;
     stats.type_aliases = program.type_code_aliases.size();
 
@@ -4660,7 +4684,8 @@ SymbolNameRebindStats resolve_symbol_name_refs(
     }
     ModuleSymbolRebinder module_rebinder(program, var_type, alias_target,
                                          methods_by_name, method_ret_by_tag,
-                                         class_base, stats);
+                                         class_base, stats,
+                                         allow_module_stub_rebind);
     // RecursiveVisitor 是前序遍历：外层链式调用（`a.m().n(...)`）先于内层
     // 接收者调用 `m()` 处理，首次扫描时接收者仍是 Module，静态类型不可定。
     // 内层绑定后重跑，外层才能解析。循环到不再新增绑定为止（上限 3 轮，
