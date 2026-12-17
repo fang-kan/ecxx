@@ -1749,41 +1749,65 @@ private:
     // 用尾部 `u32 0 + 36 01` 自洽校验选择；先试新布局，避免正常行被误判。
     // （真实样本：远程求助.e `edge_解析console_json` 的 4 条 0x20 行，
     //   ECL 1.2.5.7 编译通过且产物不含其文本。）
-    bool parse_text_code(std::uint32_t position, StmtId& out,
-                         std::uint32_t& next) {
-        const auto layout_ok = [this](std::uint32_t length,
-                                      std::uint64_t text_begin) {
-            if (length == 0) return false;
-            const std::uint64_t end = text_begin + length;
+    // 纯布局探测（不设置失败状态）：新/旧布局尾部的 `u32 0 + 36 01` 自洽
+    // 且文本以 NUL 结尾时返回 true，并给出 length（含尾部 NUL）/text_begin。
+    // 供 idx 非 0 的文本代码行分流前做安全预检，避免把未知字节误判为文本行。
+    bool probe_text_code(std::uint32_t position, std::uint32_t& length,
+                         std::uint32_t& text_begin) const {
+        const auto layout_ok = [this](std::uint32_t len,
+                                      std::uint64_t begin) {
+            const std::uint64_t end = begin + len;
             if (end + 6 > code_.size()) return false;
             const std::size_t text_end = static_cast<std::size_t>(end);
+            if (len == 0) {
+                // 空文本行：text_begin 直接就是固定零域 + 终止符。
+                return code_[text_end] == 0 && code_[text_end + 1] == 0 &&
+                       code_[text_end + 2] == 0 && code_[text_end + 3] == 0 &&
+                       code_[text_end + 4] == 0x36 &&
+                       code_[text_end + 5] == 0x01;
+            }
             if (code_[text_end - 1] != 0) return false;
             return code_[text_end] == 0 && code_[text_end + 1] == 0 &&
                    code_[text_end + 2] == 0 && code_[text_end + 3] == 0 &&
                    code_[text_end + 4] == 0x36 && code_[text_end + 5] == 0x01;
         };
+        const std::uint64_t new_pos = static_cast<std::uint64_t>(position) + 9;
+        if (new_pos + 4 <= code_.size()) {
+            const std::uint32_t len =
+                load_u32(code_.data() + new_pos);
+            if (layout_ok(len, static_cast<std::uint64_t>(position) + 13)) {
+                length = len;
+                text_begin = position + 13;
+                return true;
+            }
+        }
+        const std::uint64_t old_pos = static_cast<std::uint64_t>(position) + 13;
+        if (old_pos + 4 <= code_.size()) {
+            const std::uint32_t len =
+                load_u32(code_.data() + old_pos);
+            if (layout_ok(len, static_cast<std::uint64_t>(position) + 17)) {
+                length = len;
+                text_begin = position + 17;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool parse_text_code(std::uint32_t position, StmtId& out,
+                         std::uint32_t& next) {
         std::uint32_t length = 0;
         std::uint32_t text_begin = 0;
-        std::uint32_t new_length = 0;
-        std::uint32_t old_length = 0;
-        if (read_u32(position + 9, new_length) &&
-            layout_ok(new_length,
-                      static_cast<std::uint64_t>(position) + 13)) {
-            length = new_length;
-            text_begin = position + 13;
-        } else if (read_u32(position + 13, old_length) &&
-                   layout_ok(old_length,
-                             static_cast<std::uint64_t>(position) + 17)) {
-            length = old_length;
-            text_begin = position + 17;
-        } else {
+        if (!probe_text_code(position, length, text_begin)) {
             return fail_code(position, kParseDisguisedCode,
                              "文本代码行布局非法（新/旧布局均不匹配）");
         }
         const std::size_t text_end =
             static_cast<std::size_t>(text_begin) + length;
-        const auto content = code_.subspan(
-            static_cast<std::size_t>(text_begin), length - 1);
+        // length 含末尾 NUL；空文本行 length==0，文本区为空（不得 length-1 下溢）。
+        const std::size_t content_length = length == 0 ? 0 : length - 1;
+        const auto content =
+            code_.subspan(static_cast<std::size_t>(text_begin), content_length);
         Stmt stmt;
         stmt.kind = StmtKind::TextCode;
         stmt.offset = position;
@@ -1802,15 +1826,22 @@ private:
         const std::uint32_t idx = load_u32(code_.data() + position + 1);
         const std::uint16_t lib = load_u16(code_.data() + position + 5);
         const std::uint16_t flags = load_u16(code_.data() + position + 7);
-        // 文本代码行（无 TAG）：6A idx=0 lib=0xFFFF，
+        // 文本代码行（无 TAG）：6A lib=0xFFFF，
         //   flags=0x0040（普通文本行）或 0x0020（注释/调试文本行），
         //   新布局 text_len u32（含 NUL）@+9 | text GBK[NUL] @+13 | u32 0 | 36 01；
         //   旧 t2e 布局 reserved u32@+9 | len@+13 | text@+17 | u32 0 | 36 01。
-        // 必须在按普通 6A 读 +13 note_len 之前分流，否则短行会静默吞掉
-        // 后续字节。布局不合法时走原有失败/错误恢复路径。
-        if (idx == 0 && lib == kLibEmpty &&
-            (flags == 0x0040u || flags == 0x0020u)) {
-            return parse_text_code(position, out, next);
+        // idx 通常为 0；IDE 也可能写入非 0 行标识（真实样本 0x00972AF4，
+        // `邮件认领(数据库版-)同步服务端(E2EE).e` 0x04972A56）。idx 非 0 时
+        // 先做纯布局预检，自洽才按文本代码行处理，否则保持普通 6A 失败/恢复
+        // 路径，避免把未知字节误判。必须在按普通 6A 读 +13 note_len 之前
+        // 分流，否则短行会静默吞掉后续字节。
+        if (lib == kLibEmpty && (flags == 0x0040u || flags == 0x0020u)) {
+            std::uint32_t probe_length = 0;
+            std::uint32_t probe_begin = 0;
+            if (idx == 0 ||
+                probe_text_code(position, probe_length, probe_begin)) {
+                return parse_text_code(position, out, next);
+            }
         }
         const Range header = add_header(position, 17);
         std::uint32_t p = position + 13;
@@ -1930,6 +1961,188 @@ private:
         return true;
     }
 
+    // 源码形态块头（IDE 只读源码方法）：6C/6B 走布局 A（与 6A 文本行同构，
+    // idx 字段存块 kind、lib=0、flags=0x0040、text 为块首源码行）。真实样本
+    // `客户端自用版本 - 关检融合版.e` 方法 0x04C6D524 @2989：
+    // `6C 01000000 0000 4000 17000000 "如果真 (flag_数据不全)\0" 00000000 36 01`。
+    // 执行形态块头（kind@+1, block_flags@+5, note_len@+13）的 flags@+7
+    // 不为 0x0040，故按 flags + 尾部自洽探测安全分流。
+    bool is_source_block_head(std::uint32_t position,
+                              std::uint32_t& length,
+                              std::uint32_t& text_begin) {
+        if (!need(position, 13)) return false;
+        if (load_u16(code_.data() + position + 5) != 0) return false;
+        if (load_u16(code_.data() + position + 7) != 0x0040u) return false;
+        return probe_text_code(position, length, text_begin);
+    }
+
+    std::string trim_source_text(std::string_view text) const {
+        std::size_t begin = 0;
+        std::size_t end = text.size();
+        const auto is_space = [](char c) {
+            return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+        };
+        while (begin < end && is_space(text[begin])) ++begin;
+        while (end > begin && is_space(text[end - 1])) --end;
+        return std::string(text.substr(begin, end - begin));
+    }
+
+    bool is_simple_source_name(std::string_view text) const {
+        if (text.empty()) return false;
+        for (const char raw : text) {
+            const unsigned char c = static_cast<unsigned char>(raw);
+            if (c >= 0x80) continue;  // UTF-8 标识符字节
+            const bool ascii_word = (c >= '0' && c <= '9') ||
+                                    (c >= 'a' && c <= 'z') ||
+                                    (c >= 'A' && c <= 'Z') || c == '_';
+            if (!ascii_word) return false;
+        }
+        return true;
+    }
+
+    // `.e` 的 exe/check 通路没有按名绑定阶段（parse_e 直接按 TAG 绑定），
+    // 源码块头的裸标识符必须在这里解析成 TAG：先查当前方法参数/局部，
+    // 再在全变量表里按唯一同名兜底（同名局部跨方法复用时不猜）。
+    std::uint32_t resolve_source_variable(std::string_view name) {
+        std::vector<std::uint32_t> hits;
+        const auto scan = [&](const model::VariableTable& table) {
+            for (const model::Variable& var : table.vars) {
+                if (var.name == name && var.tag != 0) hits.push_back(var.tag);
+            }
+        };
+        scan(method_.params);
+        scan(method_.locals);
+        if (!hits.empty()) {
+            return hits.size() == 1 ? hits.front() : 0;
+        }
+        const StringId id = intern(name);
+        if (id == 0) return 0;
+        for (const auto& [tag, var_name] : names_.variables) {
+            if (var_name == id && tag != 0) hits.push_back(tag);
+        }
+        return hits.size() == 1 ? hits.front() : 0;
+    }
+
+    // 把源码块头 `如果真 (flag_x)` 的括号内简单条件转成表达式：
+    // 裸标识符 → 未绑定 Variable RefExpr（binder 按名解析）；`真`/`假`
+    // → 逻辑字面量；空 → 无条件。复杂条件暂不支持（诚实报解析失败）。
+    bool make_source_condition(std::string_view header, std::uint32_t position,
+                               ExprId& cond, bool& unsupported) {
+        cond = 0;
+        unsupported = false;
+        const std::size_t open = header.find('(');
+        const std::size_t close = header.rfind(')');
+        if (open == std::string_view::npos || close == std::string_view::npos ||
+            close <= open) {
+            return true;
+        }
+        const std::string inner =
+            trim_source_text(header.substr(open + 1, close - open - 1));
+        if (inner.empty()) return true;
+        if (inner == "真" || inner == "假") {
+            Expr expr;
+            expr.kind = ExprKind::Literal;
+            expr.lit_kind = static_cast<std::uint8_t>(LitKind::Bool);
+            expr.offset = position;
+            expr.value = inner == "真" ? 1u : 0u;
+            cond = builder_.add_expr(expr);
+            return true;
+        }
+        if (!is_simple_source_name(inner)) {
+            unsupported = true;
+            return false;
+        }
+        const std::uint32_t tag = resolve_source_variable(inner);
+        if (tag == 0) {
+            // 无法静态解析成唯一变量 TAG：`.e` 通路没有按名绑定阶段，
+            // 不能留下未绑定 Ref（会在 codegen 报 tag 0），诚实报解析失败。
+            unsupported = true;
+            return false;
+        }
+        Expr expr;
+        expr.kind = ExprKind::RefExpr;
+        expr.source = 0x1D;
+        expr.offset = position;
+        expr.ref = make_variable_ref(tag);
+        cond = builder_.add_expr(expr);
+        return true;
+    }
+
+    bool parse_source_if(std::uint32_t position, std::uint8_t opcode,
+                         std::uint32_t length, std::uint32_t text_begin,
+                         StmtId& out, std::uint32_t& next) {
+        const std::size_t text_end =
+            static_cast<std::size_t>(text_begin) + length;
+        const std::size_t content_length = length == 0 ? 0 : length - 1;
+        const std::string header = common::gbk_to_utf8_lossy(
+            code_.subspan(static_cast<std::size_t>(text_begin),
+                          content_length));
+        const std::uint16_t kind =
+            static_cast<std::uint16_t>(load_u32(code_.data() + position + 1));
+        ExprId cond = 0;
+        bool unsupported = false;
+        if (!make_source_condition(header, position, cond, unsupported)) {
+            (void)unsupported;
+            return fail_code(position, kParseDisguisedCode,
+                             "源码形态块头条件暂不支持: " + header);
+        }
+        std::uint32_t p = static_cast<std::uint32_t>(text_end + 6);
+        const Stop closer = opcode == 0x6B ? Stop{0x51, 0x72}
+                                           : Stop{0x52, 0x73};
+        Stop stops[2] = {Stop{0x50, 0}, closer};
+        std::vector<StmtId> then_body;
+        std::uint32_t q = p;
+        int term = -1;
+        parse_body(p, stops, 2, then_body, q, term);
+        std::vector<StmtId> else_body;
+        std::uint32_t else_offset = ast::kNoOffset;
+        if (term == 0) {
+            else_offset = q;
+            ++q;
+            term = -1;
+            parse_body(q, &closer, 1, else_body, q, term);
+        }
+        const bool found_closer = matches_stop(q, closer);
+        const std::uint32_t closer_offset = q;
+        if (found_closer) {
+            q += 2;
+        } else {
+            diag_code(5, q, kParseBlockInvalid,
+                      "如果块缺少结束字节（缺块尾）");
+        }
+        bool exact = false;
+        const std::uint8_t seg1_type = opcode == 0x6B ? 1 : 2;
+        const std::uint32_t block_end =
+            found_closer ? closer_offset + 1
+                         : static_cast<std::uint32_t>(code_.size());
+        const std::uint32_t seg1_index =
+            record_block(seg1_type, position, block_end, exact);
+
+        NodeExtra extra;
+        extra.block_kind = kind;
+        extra.block_seg1 = static_cast<std::uint16_t>(seg1_index);
+        extra.end_offset = q;
+        Stmt stmt;
+        stmt.kind = opcode == 0x6B ? StmtKind::If : StmtKind::IfTrue;
+        stmt.offset = position;
+        // 源码块首行不是备注：条件已进入 kids，e2t 从表达式渲染 `如果真
+        // (...)`；若写到 stmt.text，emit_txt 会把它当块备注再追加一条注释。
+        stmt.text = 0;
+        stmt.u16a = kind;
+        stmt.kids = cond != 0
+                        ? builder_.add_expr_children(
+                              std::span<const ExprId>(&cond, 1))
+                        : Range{};
+        stmt.kids2 = add_stmt_range(then_body);
+        stmt.kids3 = add_stmt_range(else_body);
+        stmt.aux = else_offset;
+        stmt.extra = builder_.add_extra(extra);
+        seg0_hit(position, 1);
+        out = builder_.add_stmt(stmt);
+        next = q;
+        return true;
+    }
+
     std::uint32_t record_block(std::uint8_t type, std::uint32_t start,
                                std::uint32_t end_plus1, bool& exact) {
         const std::uint32_t index = reg1_.take(type, start, end_plus1, exact);
@@ -1943,6 +2156,12 @@ private:
 
     bool parse_if(std::uint32_t position, std::uint8_t opcode, StmtId& out,
                   std::uint32_t& next) {
+        std::uint32_t source_length = 0;
+        std::uint32_t source_begin = 0;
+        if (is_source_block_head(position, source_length, source_begin)) {
+            return parse_source_if(position, opcode, source_length,
+                                   source_begin, out, next);
+        }
         std::uint16_t kind = 0;
         StringId note_text = 0;
         Range note_raw;
@@ -2147,14 +2366,35 @@ private:
         bool tail_had_sep = false;
         std::uint32_t tail_offset = q;
         if (matches_stop(q, closer)) {
-            if (!need(q, 18)) return false;
-            tail_kind = load_u32(code_.data() + q + 2);
-            tail_flags = load_u32(code_.data() + q + 6);
-            tail_zeros = add_header(q + 6, 12);
-            std::uint32_t r = q + 18;
-            if (!parse_args(r, tail_had_sep, tail_args, r)) return false;
-            reg0_.take(tail_offset + 1);
-            q = r;
+            // 源码形态循环尾：`55` + 一条 opcode=71 的布局 A 文本行
+            // （kind@+2、lib=0、flags=0x0040、len@+q+10、text@q+14）。
+            // 真实样本 0x04C6D524 @2955/@3083：`55 71 08000000 0000 4000
+            // 0e000000 "计次循环尾 ()\0" 00000000 36 01`。尾行文本只是
+            // 结构标记，不产生代码；按文本行长度推进，避免把文本字节
+            // 误当实参（旧逻辑从 q+18 起 parse_args，会吞掉整行）。
+            std::uint32_t source_length = 0;
+            std::uint32_t source_begin = 0;
+            const bool source_tail =
+                need(q, 13) &&
+                load_u16(code_.data() + q + 8) == 0x0040u &&
+                probe_text_code(q + 1, source_length, source_begin);
+            if (source_tail) {
+                tail_kind = load_u32(code_.data() + q + 2);
+                tail_flags = load_u16(code_.data() + q + 8);
+                std::uint32_t r = static_cast<std::uint32_t>(
+                    static_cast<std::size_t>(source_begin) + source_length + 6);
+                reg0_.take(tail_offset + 1);
+                q = r;
+            } else {
+                if (!need(q, 18)) return false;
+                tail_kind = load_u32(code_.data() + q + 2);
+                tail_flags = load_u32(code_.data() + q + 6);
+                tail_zeros = add_header(q + 6, 12);
+                std::uint32_t r = q + 18;
+                if (!parse_args(r, tail_had_sep, tail_args, r)) return false;
+                reg0_.take(tail_offset + 1);
+                q = r;
+            }
         } else {
             diag_code(5, q, kParseLoopTailMissing,
                       "循环块缺少结束字节 55 71（缺循环尾）");

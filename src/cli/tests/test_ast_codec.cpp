@@ -3098,6 +3098,163 @@ Status test_trailing_call_note() {
     return {};
 }
 
+// 2026-12-17：真实样本 `邮件认领(数据库版-)同步服务端(E2EE).e` 方法
+// 0x04972A56 段 5@0 的文本代码行，idx 非 0（IDE 写入的行标识
+// 0x00972AF4），lib=0xFFFF、flags=0x0020、新布局 len=0x46（含 NUL）。
+// parse_e 必须靠纯布局预检识别为 TextCode（而非 RawStmt 伪装代码），
+// 保留原始字节（含 idx）并逐字节回环；codegen 不生成代码。
+Status test_text_code_nonzero_idx() {
+    const std::vector<std::uint8_t> bytes = {
+        0x6A,
+        // idx = 0x00972AF4（非 0 行标识）。
+        0xF4, 0x2A, 0x97, 0x00,
+        0xFF, 0xFF,  // lib = kLibEmpty
+        0x20, 0x00,  // flags = 0x0020
+        0x46, 0x00, 0x00, 0x00,  // len = 0x46（含尾部 NUL）
+        // GBK：作用：注册舱单账号查询/切换接口；必须在
+        //      全局_服务器.启动() 之前调用。
+        0xD7, 0xF7, 0xD3, 0xC3, 0xA3, 0xBA, 0xD7, 0xA2, 0xB2, 0xE1, 0xB2,
+        0xD5, 0xB5, 0xA5, 0xD5, 0xCB, 0xBA, 0xC5, 0xB2, 0xE9, 0xD1, 0xAF,
+        0x2F, 0xC7, 0xD0, 0xBB, 0xBB, 0xBD, 0xD3, 0xBF, 0xDA, 0xA3, 0xBB,
+        0xB1, 0xD8, 0xD0, 0xEB, 0xD4, 0xDA, 0x20, 0xC8, 0xAB, 0xBE, 0xD6,
+        0x5F, 0xB7, 0xFE, 0xCE, 0xF1, 0xC6, 0xF7, 0x2E, 0xC6, 0xF4, 0xB6,
+        0xAF, 0x28, 0x29, 0x20, 0xD6, 0xAE, 0xC7, 0xB0, 0xB5, 0xF7, 0xD3,
+        0xC3, 0xA1, 0xA3, 0x00,
+        // 尾部：u32 0 + 36 01。
+        0x00, 0x00, 0x00, 0x00, 0x36, 0x01,
+        // 后续正常语句：返回 ()。
+        0x6A, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x01};
+
+    model::ProgramSegment model;
+    model::SupportLib library;
+    library.short_name = "krnln";
+    model.support_libs.push_back(library);
+    model::Assembly assembly;
+    assembly.tag = 0x09972A55u;
+    assembly.name = "程序集_舱单回填与账号";
+    model.assemblies.push_back(assembly);
+    model::Method source;
+    source.tag = 0x04972A56u;
+    source.owner = assembly.tag;
+    source.name = "子程序_内部_舱单回填与账号_初始化";
+    source.sections.data[5] = bytes;
+    model.methods.push_back(source);
+
+    auto parsed = codec::parse_e(model, nullptr);
+    if (!parsed.ok()) return parsed.status();
+    if (parsed.value().methods.empty()) {
+        return fail("text_code_nonzero_idx: parse_e 未产出方法");
+    }
+    const ast::Program& program = parsed.value();
+    const ast::Stmt* body = ast::stmt_at(program, program.methods[0].body);
+    if (body == nullptr || body->kids.count != 2) {
+        return fail("text_code_nonzero_idx: 方法体语句数不是 2");
+    }
+    const auto child = [&](std::uint32_t i) {
+        return ast::stmt_at(program,
+                            program.arena.stmt_children[body->kids.begin + i]);
+    };
+    const ast::Stmt* text = child(0);
+    const ast::Stmt* ret = child(1);
+    if (text == nullptr || text->kind != ast::StmtKind::TextCode) {
+        return fail("text_code_nonzero_idx: 首条未识别为 TextCode");
+    }
+    if (text->offset != 0 || text->kids.count != 89) {
+        return fail("text_code_nonzero_idx: blob 区间不符");
+    }
+    if (ast::text_code_flags(program, *text) != 0x0020u) {
+        return fail("text_code_nonzero_idx: flags 不是 0x0020");
+    }
+    if (ast::string_at(program, text->text) !=
+        "作用：注册舱单账号查询/切换接口；必须在 全局_服务器.启动() 之前调用。") {
+        return fail("text_code_nonzero_idx: 文本不符");
+    }
+    if (ret == nullptr || ret->kind != ast::StmtKind::Return ||
+        ret->offset != 89) {
+        return fail("text_code_nonzero_idx: 返回语句偏移不符");
+    }
+    auto emitted = codec::emit_method_code(program, program.methods[0]);
+    if (!emitted.ok()) return emitted.status();
+    if (emitted.value().seg5 != bytes) {
+        return fail("text_code_nonzero_idx: parse_e → emit_e 未逐字节回环");
+    }
+    return {};
+}
+
+// 2026-12-17：真实样本 `客户端自用版本 - 关检融合版.e` 方法 0x04C6D524
+// 段 5@2936 的空文本代码行：lib=0xFFFF、flags=0x0040、idx=0、新布局
+// len=0（空行，无文本字节），紧接固定零域 u32 0 与 `36 01`，共 19B。
+// probe/parse 必须识别为 TextCode（len==0 不得判布局非法），文本为空，
+// 原始字节逐字节回环；codegen 不生成代码。
+Status test_text_code_empty() {
+    const std::vector<std::uint8_t> bytes = {
+        0x6A,
+        0x00, 0x00, 0x00, 0x00,  // idx = 0
+        0xFF, 0xFF,              // lib = kLibEmpty
+        0x40, 0x00,              // flags = 0x0040（普通文本行）
+        0x00, 0x00, 0x00, 0x00,  // len = 0（空行）
+        0x00, 0x00, 0x00, 0x00,  // 固定零域
+        0x36, 0x01,              // 终止符
+        // 后续正常语句：返回 ()。
+        0x6A, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x01};
+
+    model::ProgramSegment model;
+    model::SupportLib library;
+    library.short_name = "krnln";
+    model.support_libs.push_back(library);
+    model::Assembly assembly;
+    assembly.tag = 0x04C6D523u;
+    assembly.name = "窗口程序集_窗口_模板导入";
+    model.assemblies.push_back(assembly);
+    model::Method source;
+    source.tag = 0x04C6D524u;
+    source.owner = assembly.tag;
+    source.name = "子程序_内部_刷新批量修改按钮状态";
+    source.sections.data[5] = bytes;
+    model.methods.push_back(source);
+
+    auto parsed = codec::parse_e(model, nullptr);
+    if (!parsed.ok()) return parsed.status();
+    if (parsed.value().methods.empty()) {
+        return fail("text_code_empty: parse_e 未产出方法");
+    }
+    const ast::Program& program = parsed.value();
+    const ast::Stmt* body = ast::stmt_at(program, program.methods[0].body);
+    if (body == nullptr || body->kids.count != 2) {
+        return fail("text_code_empty: 方法体语句数不是 2");
+    }
+    const auto child = [&](std::uint32_t i) {
+        return ast::stmt_at(program,
+                            program.arena.stmt_children[body->kids.begin + i]);
+    };
+    const ast::Stmt* text = child(0);
+    const ast::Stmt* ret = child(1);
+    if (text == nullptr || text->kind != ast::StmtKind::TextCode) {
+        return fail("text_code_empty: 首条未识别为 TextCode");
+    }
+    if (text->offset != 0 || text->kids.count != 19) {
+        return fail("text_code_empty: blob 区间不符");
+    }
+    if (ast::text_code_flags(program, *text) != 0x0040u) {
+        return fail("text_code_empty: flags 不是 0x0040");
+    }
+    if (!ast::string_at(program, text->text).empty()) {
+        return fail("text_code_empty: 文本非空");
+    }
+    if (ret == nullptr || ret->kind != ast::StmtKind::Return ||
+        ret->offset != 19) {
+        return fail("text_code_empty: 返回语句偏移不符");
+    }
+    auto emitted = codec::emit_method_code(program, program.methods[0]);
+    if (!emitted.ok()) return emitted.status();
+    if (emitted.value().seg5 != bytes) {
+        return fail("text_code_empty: parse_e → emit_e 未逐字节回环");
+    }
+    return {};
+}
+
 // B98-R7 B：模块方法 0x042271BB 段 5@3037 的赋值，左值
 // `局部数组X[自由函数(a,b)]`。段 2 只登记 21 位置、段 3 未登记成员写法，
 // 且基为数组变量 → 必须解析为 Index(IndexKind::Call)，而非 ChainMember 调用。
@@ -4177,6 +4334,10 @@ constexpr TestCase kW12Tests[] = {
      &test_b98_compact_inert_tail},
     // 2026-12-12：无 6A 的尾随调用注释记录 → TextCode(0x20)，不生成代码。
     {"trailing_call_note", TestGroup::kEmit, &test_trailing_call_note},
+    // 2026-12-17：idx 非 0 的文本代码行（真实样本 0x04972A56）→ TextCode。
+    {"text_code_nonzero_idx", TestGroup::kEmit, &test_text_code_nonzero_idx},
+    // 2026-12-17：len==0 的空文本代码行（真实样本 0x04C6D524）→ TextCode。
+    {"text_code_empty", TestGroup::kEmit, &test_text_code_empty},
     {"b98_index_call_lvalue", TestGroup::kEmit,
      &test_b98_index_call_lvalue},
     // B136：无维数“数组”参数 + `3A 21` 链基必须解析为 Index(Call)；
