@@ -135,6 +135,7 @@ SourceFile slice_source_file(const SourceFile& file, std::size_t begin,
     begin = std::min(begin, line_count);
     end = std::min(std::max(end, begin), line_count);
     part.line_base = file.line_base + static_cast<std::uint32_t>(begin);
+    part.source_tail = end >= file.lines.size() && file.source_tail;
     part.lines.assign(file.lines.begin() + static_cast<std::ptrdiff_t>(begin),
                       file.lines.begin() + static_cast<std::ptrdiff_t>(end));
     if (file.line_offsets.size() >= end) {

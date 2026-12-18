@@ -1380,8 +1380,9 @@ void Renderer::render_stmt_list(std::span<const StmtId> ids, int depth,
         if (stmt == nullptr) continue;
         if (stmt->kind == StmtKind::Empty) {
             // 严格回环用显式标记行保留 19B 空语句；非严格 e2t 把空语句
-            // 写成空行，parse_txt 会把方法体内的空行还原成 Empty（与 IDE
-            // 保存口径一致；方法之间的分隔空行由 parse_method_body 裁掉）。
+            // 写成空行，parse_txt 会把方法体内的空行（含尾部/连续空行）
+            // 还原成 Empty（与 IDE 保存口径一致；方法之间的分隔空行由
+            // parse_method_body 只跳过 1 个）。
             render_stmt_flags(program_, *stmt, indent(depth), lines);
             lines.push_back(options_.strict ? indent(depth) + ".空语句"
                                             : std::string());
@@ -2464,11 +2465,9 @@ void append_code_files(TextProject& project, const ast::Program& program,
             }
         }
         std::vector<std::string> body = renderer.render_assembly(assembly);
-        // 非严格 e2t：方法体末尾的空语句渲染成空行，文件尾部不再保留
-        // 多余空行（严格回环的 `.空语句` 标记不受影响）。
-        if (!options.strict) {
-            while (!body.empty() && body.back().empty()) body.pop_back();
-        }
+        // 非严格 e2t：方法体 Empty 渲染为空行（含方法尾部/连续空行），
+        // 不再裁剪程序集末尾方法的尾部空行；方法间分隔空行由
+        // render_assembly 固定输出 1 个（严格 `.空语句` 标记不受影响）。
         // 程序集头（.程序集/.继承/程序集变量）与第一个 .子程序 之间空一行。
         if (!body.empty()) lines.emplace_back();
         lines.insert(lines.end(), body.begin(), body.end());
@@ -2501,9 +2500,10 @@ void append_code_files(TextProject& project, const ast::Program& program,
                 content += "\r\n";
             }
         } else {
-            // 非严格 e2t：空语句已渲染为空行，多个 Empty 与方法分隔空行会
-            // 叠加。这里只在写文件时把连续空行折叠为最多 1 行；AST/解析
-            // 不变，严格回环也不经过此分支。
+            // 非严格 e2t：空语句已渲染为空行，不得折叠连续空行或删除文件尾
+            // 空行——每个空行对应方法体内一条 19B 空语句；方法间分隔空行由
+            // t2e 按“边界前恰跳过 1 个尾部空行”规则区分。严格回环不经过
+            // 此分支。
             std::vector<std::string> output;
             output.reserve(lines.size() + 4);
             output.push_back(lines.front());
@@ -2523,14 +2523,7 @@ void append_code_files(TextProject& project, const ast::Program& program,
                 output.emplace_back();  // `.支持库` 与 `.程序集` 之间空一行
             }
             for (std::size_t i = 1; i < lines.size(); ++i) {
-                const std::string& line = lines[i];
-                if (line.empty() && !output.empty() && output.back().empty()) {
-                    continue;  // 连续空行折叠为 1 行
-                }
-                output.push_back(line);
-            }
-            while (!output.empty() && output.back().empty()) {
-                output.pop_back();  // 文件尾不多空行
+                output.push_back(lines[i]);
             }
             content = join_lines(output, true);
         }

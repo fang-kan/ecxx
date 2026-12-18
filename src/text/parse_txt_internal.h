@@ -140,6 +140,9 @@ struct SourceFile {
     // 混写文件切分后的合成文件：本片段的第 0 行对应原文件第 line_base 行
     // （0 基）。line_offsets 仍复制原文件偏移，因此诊断/位置保持原文。
     std::uint32_t line_base = 0;
+    // 片段是否延伸到原始文件末尾（非切片恒为 true）。切片后面还有原文行
+    // 时，片段末尾的空行后仍有边界行（分隔空行语义同 end < lines.size()）。
+    bool source_tail = true;
 };
 
 // 混写文件（一个 .e.txt 里同时出现声明与代码）切分后的一段连续行。

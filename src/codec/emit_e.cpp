@@ -102,10 +102,12 @@ public:
         }
         code_.reserve(method_.extra.code_len != 0 ? method_.extra.code_len
                                                   : 256);
-        for (std::uint32_t i = 0; i < body->kids.count; ++i) {
-            if (!emit_stmt(arena_.stmt_children[body->kids.begin + i], 1)) {
-                return status_;
-            }
+        if (!emit_stmt_list(body->kids, body->offset, 0)) return status_;
+        if (!from_e_ && body->kids.count == 0) {
+            // FromTxt 空方法体：IDE 要求每个子程序方法体至少一条 19B 空语句
+            // （`子程序1` 原六段 [4,0,0,0,0,19]，seg0=[0]）。FromE 空方法
+            // 原本就有 Empty 语句，不注入。
+            emit_empty_stmt(body->offset);
         }
         if (failed_) return status_;
 
@@ -1078,16 +1080,35 @@ private:
 
     // ---- 语句 ----
 
-    // 块体末尾补空语句（仅 FromTxt；FromE 字节保真不得改）。
+    // 写一条 19B 空语句（`6A 00000000 FFFF 0000 00000000 00000000 36 01`）
+    // 并把语句起点登记到 seg0：origin 是 AST/方法根偏移，start 是本次发射
+    // 的方法内偏移。
+    void emit_empty_stmt(std::uint32_t origin) {
+        const std::uint32_t start =
+            static_cast<std::uint32_t>(code_.size());
+        put_u8(0x6A);
+        put_u32(0);
+        put_u16(kLibEmpty);
+        put_u16(0);
+        put_zeros(4);
+        put_u32(0);  // note_len
+        put_u8(0x36);
+        put_u8(0x01);
+        register_seg(seg0_, origin, start);
+    }
+
+    // 块体/方法根末尾补空语句（仅 FromTxt；FromE 字节保真不得改）。
     //
-    // 规则只对**条件块**（`.如果/.如果真/.判断`）生效：块体最后一条语句是
-    // 条件块时，IDE 保存形态在该块结束标记与父块结束/尾之间插入一条 19B
-    // 空语句（`6A 00000000 FFFF … 36 01`），作为外层流程线的收尾锚点。
+    // 规则只对**条件块**（`.如果/.如果真/.判断`）生效：块体或方法根最后
+    // 一条语句是条件块时，IDE 保存形态在该块结束标记与父块结束/方法尾之间
+    // 插入一条 19B 空语句，作为外层流程线的收尾锚点（方法根规则 2026-12-18
+    // 补齐：用户 `1.e` 的 `__启动窗口_创建完毕` 原六段
+    // [16,9,0,4,0,121]，seg0 最后锚点 102 指向方法根 Empty）。
     // `5.e`（IDE 正常形态）与 7 个官方/IDE 样本 426 处全部成立、0 反例；
     // t2e 产物的 24 处缺失正是流程线延伸到底部的根因。
     // 反例：`zyJson2.6.e` 的 `取所有值W`（`.如果真` 体内以 `.计次循环尾`
     // 结尾）不带空语句，因此 **Loop 结尾不补**。
-    // 证据：docs/reference/t2e-ide-flowlines-5e.md §3、§6.1。
+    // 证据：docs/reference/t2e-ide-flowlines-5e.md §3、§6.1、§10。
     bool emit_stmt_list(Range range, std::uint32_t offset,
                         std::uint32_t depth) {
         if (!range_in(range, arena_.stmt_children.size())) {
@@ -1105,19 +1126,9 @@ private:
                 (last->kind == StmtKind::If ||
                  last->kind == StmtKind::IfTrue ||
                  last->kind == StmtKind::Judge)) {
-                const std::uint32_t start =
-                    static_cast<std::uint32_t>(code_.size());
-                put_u8(0x6A);
-                put_u32(0);
-                put_u16(kLibEmpty);
-                put_u16(0);
-                put_zeros(4);
-                put_u32(0);  // note_len
-                put_u8(0x36);
-                put_u8(0x01);
                 // FromTxt 的 finalize_offsets 只按登记顺序输出 offset，
-                // origin 不参与排序；沿用块语句偏移即可。
-                register_seg(seg0_, offset, start);
+                // origin 不参与排序；沿用块语句/方法根偏移即可。
+                emit_empty_stmt(offset);
             }
         }
         return true;

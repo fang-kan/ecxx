@@ -127,13 +127,19 @@ void ProjectParser::parse_method_body(MethodState& state,
         return;
     }
 
-    // 方法体末尾的空行是 e2t/IDE 的子程序分隔或文件尾格式，不是正文语句：
-    // 官方 `.e` 只把用户写在方法体内（含块内）的空行编码成 19B 空语句，
-    // 方法之间/文件头尾的空行不产生 Empty。这里先把方法范围尾部的空行裁掉，
-    // 否则 `ecxx e2t` 在方法之间输出的分隔空行会被误当成 Empty。
+    // 方法范围尾部的空行：
+    // - 若后面还有边界行（下一个 `.子程序/.程序集/...`，或混写切片后面
+    //   仍有原文行），紧邻边界的恰好 1 个空行是 `ecxx e2t` 输出的方法
+    //   分隔空行，跳过它；其余尾部空行都是方法体 Empty，由 parse_block
+    //   还原（连续 Empty 不再折叠，保留 1:1 数量）；
+    // - 若方法在文件尾（end == file.lines.size() 且切片到原文末尾），没有
+    //   分隔空行，尾部空行全部是方法体 Empty（非严格 e2t 往返保真）。
     std::size_t body_end = end;
-    while (body_end > begin && trim_left(file.lines[body_end - 1]).empty()) {
-        --body_end;
+    const bool has_boundary_after =
+        end < file.lines.size() || !file.source_tail;
+    if (has_boundary_after && body_end > begin &&
+        trim_left(file.lines[body_end - 1]).empty()) {
+        --body_end;  // 只跳过 1 个方法间分隔空行
     }
     std::size_t index = begin;
     std::vector<StmtId> statements;
@@ -230,8 +236,9 @@ std::vector<StmtId> ProjectParser::parse_block(
             // （`6A 00000000 FFFF … 3601`）：IDE 把用户输入的每个空行保存成
             // 一条 Empty。`ecxx e2t` 非严格模式也把 Empty 渲染成空行，因此
             // t2e 必须把它还原为 Empty，否则 seg0/seg5 比原始 `.e` 短，
-            // 流程线/块范围会把后续语句错位。方法之间、文件头尾的空行已在
-            // parse_method_body 里裁掉，不会到达这里。
+            // 流程线/块范围会把后续语句错位。方法之间的分隔空行（边界前
+            // 恰 1 个）已在 parse_method_body 里裁掉，不会到达这里；方法
+            // 尾部/文件尾的方法体空行保留到达这里成为 Empty。
             const StmtId empty_id = add_empty_stmt(context_loc());
             statements.push_back(empty_id);
             apply_pending_flags(empty_id);

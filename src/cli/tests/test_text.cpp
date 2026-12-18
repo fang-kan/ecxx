@@ -11,6 +11,8 @@
 #include "common/hash.h"
 #include "libmeta/reader.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 
@@ -817,8 +819,11 @@ Status test_w13_cli_e2t() {
             std::string_view::npos) {
         return fail("w13 e2t: console 代码内容不匹配");
     }
-    // 非严格 e2t：空语句写空行，但连续空行折叠为最多 1 行，文件尾只有
-    // 一个 CRLF。严格模式的 `.空语句` 标记不应出现在非严格产物里。
+    // 非严格 e2t：空语句写空行，方法体尾部/连续空行现在 1:1 保留（不再
+    // 折叠或删除文件尾空行）。console/test1 这两个样本的方法体恰好没有
+    // 连续空行或尾部 Empty，因此产物仍无 `\r\n\r\n\r\n`、文件尾仍是单个
+    // CRLF；下方的布局断言仍作为这两个样本的回归。严格模式的 `.空语句`
+    // 标记不应出现在非严格产物里。
     const auto e2t_code_layout_ok = [](std::string_view text) {
         if (text.find(".空语句") != std::string_view::npos) return false;
         if (text.find("\r\n\r\n\r\n") != std::string_view::npos) return false;
@@ -833,8 +838,9 @@ Status test_w13_cli_e2t() {
     if (!e2t_code_layout_ok(code_text)) {
         return fail("w13 e2t: console 代码出现连续空行/.空语句/尾部空行");
     }
-    // test1 含 19B 空语句：非严格产物必须把它们写成空行，且与子程序之间
-    // 的分隔空行折叠后不出现连续空行；严格产物仍保留 `.空语句`。
+    // test1 含 19B 空语句：非严格产物必须把它们写成空行；该样本的 Empty
+    // 位于方法体中部且不连续，分隔空行之外不出现连续空行；严格产物仍保留
+    // `.空语句`。
     const std::string test1_input =
         common::path_join(common::path_join(root, "test2"), "test1.e");
     if (common::path_exists(test1_input)) {
@@ -7901,6 +7907,93 @@ Status blank_load_sixseg(
     return {};
 }
 
+// 读取 .e 每个方法的六段原始字节（用于断言 seg0 锚点与 seg5 尾部）。
+Status blank_load_method_segments(
+    const std::string& e_path,
+    std::vector<std::array<std::vector<std::uint8_t>, 6>>& out) {
+    container::Container parsed;
+    if (auto status = parsed.parse_file(e_path); !status.ok()) {
+        return fail("blank_line: 容器解析失败: " + status.to_string());
+    }
+    std::size_t program_index = parsed.segment_count();
+    for (std::size_t i = 0; i < parsed.segment_count(); ++i) {
+        if (parsed.segments()[i].type_tag ==
+            model::kProgramSegmentTypeTag) {
+            program_index = i;
+        }
+    }
+    if (program_index == parsed.segment_count()) {
+        return fail("blank_line: .e 缺少程序段");
+    }
+    auto parsed_model = model::ProgramSegment::parse(
+        parsed.data(program_index));
+    if (!parsed_model.ok()) {
+        return fail("blank_line: 程序段解析失败: " +
+                    parsed_model.status().to_string());
+    }
+    out.clear();
+    for (const model::Method& method : parsed_model.value().methods) {
+        out.push_back(method.sections.data);
+    }
+    return {};
+}
+
+std::uint32_t blank_u32_at(const std::vector<std::uint8_t>& bytes,
+                           std::size_t at) {
+    return static_cast<std::uint32_t>(bytes[at]) |
+           (static_cast<std::uint32_t>(bytes[at + 1]) << 8) |
+           (static_cast<std::uint32_t>(bytes[at + 2]) << 16) |
+           (static_cast<std::uint32_t>(bytes[at + 3]) << 24);
+}
+
+const std::array<std::uint8_t, 19> kBlankEmpty19 = {
+    0x6A, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x01};
+
+bool blank_ends_with_empty19(const std::vector<std::uint8_t>& bytes) {
+    if (bytes.size() < kBlankEmpty19.size()) return false;
+    const std::size_t at = bytes.size() - kBlankEmpty19.size();
+    return std::equal(kBlankEmpty19.begin(), kBlankEmpty19.end(),
+                      bytes.begin() + static_cast<std::ptrdiff_t>(at));
+}
+
+Status blank_read_utf8_text(const std::string& path, std::string& out) {
+    auto bytes = common::read_all(path);
+    if (!bytes.ok()) {
+        return fail("blank_line: 读取输出失败 " + path);
+    }
+    const auto& data = bytes.value();
+    std::size_t offset = 0;
+    if (data.size() >= 3 && data[0] == 0xEF && data[1] == 0xBB &&
+        data[2] == 0xBF) {
+        offset = 3;
+    }
+    out.assign(reinterpret_cast<const char*>(data.data() + offset),
+               data.size() - offset);
+    return {};
+}
+
+Status blank_method_kinds(const std::string& directory,
+                          std::vector<std::vector<ast::StmtKind>>& out) {
+    text::ParseTxtOptions options;
+    auto parsed = text::parse_txt(directory, options);
+    if (!parsed.ok()) {
+        return fail("blank_line: parse_txt(" + directory + ") 失败: " +
+                    parsed.status().to_string());
+    }
+    out.clear();
+    for (const ast::Method& method : parsed.value().program.methods) {
+        std::vector<ast::StmtKind> kinds;
+        if (auto status = blank_collect_kinds(parsed.value().program,
+                                              method.body, kinds);
+            !status.ok()) {
+            return status;
+        }
+        out.push_back(std::move(kinds));
+    }
+    return {};
+}
+
 }  // namespace
 
 Status test_blank_line_empty_ast() {
@@ -8004,10 +8097,14 @@ Status test_blank_line_empty_ast() {
         !s.ok()) {
         return s;
     }
-    // after 方法：声明后空行 1 个 Empty，返回后/文件尾空行不产生语句。
-    if (after_kinds.size() != 2 || after_kinds[0] != ast::StmtKind::Empty ||
-        after_kinds[1] != ast::StmtKind::Return) {
-        return fail("blank_line: after 方法应为 [Empty, Return]");
+    // after 方法：声明后空行 1 个 Empty；文件尾（end == lines.size()）不再
+    // 裁掉尾部空行，返回后的 2 个空行也各是 1 个 Empty。
+    const std::vector<ast::StmtKind> expected_after = {
+        ast::StmtKind::Empty,  ast::StmtKind::Return,
+        ast::StmtKind::Empty,  ast::StmtKind::Empty,
+    };
+    if (after_kinds != expected_after) {
+        return fail("blank_line: after 方法应为 [Empty, Return, Empty, Empty]");
     }
     return {};
 }
@@ -8065,7 +8162,8 @@ Status test_blank_line_empty_sixseg() {
     if (base_seg.size() != 2 || blank_seg.size() != 2) {
         return fail("blank_line: 方法数不符");
     }
-    // _启动子程序：3 个空行 → seg0 +12、seg5 +57；after：1 个 → +4/+19。
+    // _启动子程序：3 个空行 → seg0 +12、seg5 +57；after：声明后 1 个 +
+    // 文件尾 2 个空行 → +12/+57（文件尾空行不再被裁掉）。
     const std::array<std::uint32_t, 6>& a = base_seg[0];
     const std::array<std::uint32_t, 6>& b = blank_seg[0];
     if (b[0] != a[0] + 12 || b[5] != a[5] + 57) {
@@ -8076,10 +8174,556 @@ Status test_blank_line_empty_sixseg() {
     }
     const std::array<std::uint32_t, 6>& c = base_seg[1];
     const std::array<std::uint32_t, 6>& d = blank_seg[1];
-    if (d[0] != c[0] + 4 || d[5] != c[5] + 19) {
-        return fail("blank_line: after 方法六段增量不符（期望 +4/+19）");
+    if (d[0] != c[0] + 12 || d[5] != c[5] + 57) {
+        return fail("blank_line: after 方法六段增量不符（期望 +12/+57）");
     }
     return {};
+}
+
+// a) 单方法只有 1 条 Empty（模拟用户报告 1.e）：e2t 文本以方法标题后一个
+// 空行（`\r\n\r\n`）结束；t2e 还原 seg0=4/seg5=19 的 19B Empty。
+Status test_tail_empty_single_method() {
+    const std::string directory = w13b_make_directory();
+    if (directory.empty()) return fail("tail_empty_single: 无法创建临时目录");
+    const std::vector<std::pair<std::string, std::string>> files = {
+        {"配置.config.json", "{\"程序类型\":1,\"名称\":\"tail1\"}\n"},
+        {"代码/main.static.e.txt",
+         ".版本 2\n.程序集 main\n.子程序 only, 整数型\n\n"},
+    };
+    Status status = w13b_write_project(directory, files);
+    const std::string input_e =
+        w13b_absolute(common::path_join(directory, "in.e"));
+    if (status.ok()) {
+        auto t2e = run_cli({"t2e", directory, input_e});
+        if (t2e.code != 0) {
+            status = fail("tail_empty_single: t2e rc=" +
+                          std::to_string(t2e.code) + " err=" + t2e.err);
+        }
+    }
+    std::vector<std::array<std::uint32_t, 6>> seg_in;
+    if (status.ok()) status = blank_load_sixseg(input_e, seg_in);
+    const std::array<std::uint32_t, 6> expect{4, 0, 0, 0, 0, 19};
+    if (status.ok() && (seg_in.size() != 1 || seg_in[0] != expect)) {
+        status = fail("tail_empty_single: 输入 .e 六段不是 [4,0,0,0,0,19]");
+    }
+    const std::string text_dir = common::path_join(directory, "txt1");
+    std::string code_text;
+    if (status.ok()) {
+        auto e2t = run_cli({"e2t", input_e, text_dir});
+        if (e2t.code != 0) {
+            status = fail("tail_empty_single: e2t rc=" +
+                          std::to_string(e2t.code) + " err=" + e2t.err);
+        } else {
+            status = blank_read_utf8_text(
+                common::path_join(text_dir, "代码/main.static.e.txt"),
+                code_text);
+        }
+    }
+    if (status.ok()) {
+        const std::string tail = ".子程序 only, 整数型\r\n\r\n";
+        if (code_text.size() < tail.size() ||
+            code_text.compare(code_text.size() - tail.size(), tail.size(),
+                              tail) != 0) {
+            status = fail("tail_empty_single: e2t 代码未以 `\\r\\n\\r\\n` 结尾");
+        } else if (code_text.find(".空语句") != std::string::npos) {
+            status = fail("tail_empty_single: 非严格 e2t 不应输出 .空语句");
+        }
+    }
+    std::vector<std::vector<ast::StmtKind>> kinds;
+    if (status.ok()) status = blank_method_kinds(text_dir, kinds);
+    if (status.ok() &&
+        (kinds.size() != 1 || kinds[0] !=
+             std::vector<ast::StmtKind>{ast::StmtKind::Empty})) {
+        status = fail("tail_empty_single: parse_txt 方法体应为 [Empty]");
+    }
+    const std::string back_e =
+        w13b_absolute(common::path_join(directory, "back.e"));
+    if (status.ok()) {
+        auto t2e = run_cli({"t2e", text_dir, back_e});
+        if (t2e.code != 0) {
+            status = fail("tail_empty_single: 回环 t2e rc=" +
+                          std::to_string(t2e.code) + " err=" + t2e.err);
+        }
+    }
+    std::vector<std::array<std::uint32_t, 6>> seg_back;
+    if (status.ok()) status = blank_load_sixseg(back_e, seg_back);
+    if (status.ok() && seg_back != seg_in) {
+        status = fail("tail_empty_single: 回环六段不一致");
+    }
+    const std::string text_dir2 = common::path_join(directory, "txt2");
+    std::string code_text2;
+    if (status.ok()) {
+        auto e2t = run_cli({"e2t", back_e, text_dir2});
+        if (e2t.code != 0) {
+            status = fail("tail_empty_single: 二次 e2t rc=" +
+                          std::to_string(e2t.code) + " err=" + e2t.err);
+        } else {
+            status = blank_read_utf8_text(
+                common::path_join(text_dir2, "代码/main.static.e.txt"),
+                code_text2);
+        }
+    }
+    if (status.ok() && code_text2 != code_text) {
+        status = fail("tail_empty_single: 两次 e2t 文本不一致");
+    }
+    remove_directory_tree(directory);
+    return status;
+}
+
+// b) 多方法：前一方法尾部 1/2 条 Empty + 后方法。t2e 只跳过 1 个方法间
+// 分隔空行，其余尾部空行还原为 Empty；e2t→t2e 数量/位置/六段一致。
+Status test_tail_empty_multi_method() {
+    for (int trailing = 1; trailing <= 2; ++trailing) {
+        const std::string directory = w13b_make_directory();
+        if (directory.empty()) {
+            return fail("tail_empty_multi: 无法创建临时目录");
+        }
+        std::string body =
+            ".版本 2\n.程序集 main\n"
+            ".子程序 first, 整数型\n    返回 (0)\n";
+        body.append(static_cast<std::size_t>(trailing + 1), '\n');
+        body += ".子程序 second, 整数型\n    返回 (0)\n";
+        const std::vector<std::pair<std::string, std::string>> files = {
+            {"配置.config.json", "{\"程序类型\":1,\"名称\":\"tailm\"}\n"},
+            {"代码/main.static.e.txt", body},
+        };
+        Status status = w13b_write_project(directory, files);
+        std::vector<std::vector<ast::StmtKind>> kinds;
+        if (status.ok()) status = blank_method_kinds(directory, kinds);
+        std::vector<ast::StmtKind> expect_first{ast::StmtKind::Return};
+        for (int i = 0; i < trailing; ++i) {
+            expect_first.push_back(ast::StmtKind::Empty);
+        }
+        if (status.ok() &&
+            (kinds.size() != 2 || kinds[0] != expect_first ||
+             kinds[1] != std::vector<ast::StmtKind>{ast::StmtKind::Return})) {
+            status = fail("tail_empty_multi: 输入 AST 尾部 Empty 数不符 n=" +
+                          std::to_string(trailing));
+        }
+        const std::string first_e =
+            w13b_absolute(common::path_join(directory, "first.e"));
+        if (status.ok()) {
+            auto t2e = run_cli({"t2e", directory, first_e});
+            if (t2e.code != 0) {
+                status = fail("tail_empty_multi: t2e rc=" +
+                              std::to_string(t2e.code) + " err=" + t2e.err);
+            }
+        }
+        std::vector<std::array<std::uint32_t, 6>> seg1;
+        if (status.ok()) status = blank_load_sixseg(first_e, seg1);
+        const std::string text_dir = common::path_join(directory, "txt1");
+        std::string code;
+        if (status.ok()) {
+            auto e2t = run_cli({"e2t", first_e, text_dir});
+            if (e2t.code != 0) {
+                status = fail("tail_empty_multi: e2t rc=" +
+                              std::to_string(e2t.code) + " err=" + e2t.err);
+            } else {
+                status = blank_read_utf8_text(
+                    common::path_join(text_dir, "代码/main.static.e.txt"),
+                    code);
+            }
+        }
+        if (status.ok()) {
+            std::string pattern = "    返回 (0)\r\n";
+            for (int i = 0; i < trailing + 1; ++i) pattern += "\r\n";
+            pattern += ".子程序 second, 整数型";
+            if (code.find(pattern) == std::string::npos) {
+                status = fail("tail_empty_multi: e2t 方法间空行数不符 n=" +
+                              std::to_string(trailing));
+            }
+        }
+        std::vector<std::vector<ast::StmtKind>> kinds2;
+        if (status.ok()) status = blank_method_kinds(text_dir, kinds2);
+        if (status.ok() && kinds2 != kinds) {
+            status = fail("tail_empty_multi: 回读 AST 不一致 n=" +
+                          std::to_string(trailing));
+        }
+        const std::string back_e =
+            w13b_absolute(common::path_join(directory, "back.e"));
+        if (status.ok()) {
+            auto t2e = run_cli({"t2e", text_dir, back_e});
+            if (t2e.code != 0) {
+                status = fail("tail_empty_multi: 回环 t2e rc=" +
+                              std::to_string(t2e.code) + " err=" + t2e.err);
+            }
+        }
+        std::vector<std::array<std::uint32_t, 6>> seg2;
+        if (status.ok()) status = blank_load_sixseg(back_e, seg2);
+        if (status.ok() && seg2 != seg1) {
+            status = fail("tail_empty_multi: 回环六段不一致 n=" +
+                          std::to_string(trailing));
+        }
+        remove_directory_tree(directory);
+        if (!status.ok()) return status;
+    }
+    return {};
+}
+
+// c) 方法体中间连续 2 个空行 = 连续 2 条 Empty，非严格 e2t/t2e 不再折叠。
+Status test_middle_consecutive_empty_roundtrip() {
+    const std::string directory = w13b_make_directory();
+    if (directory.empty()) {
+        return fail("middle_consecutive: 无法创建临时目录");
+    }
+    const std::vector<std::pair<std::string, std::string>> files = {
+        {"配置.config.json", "{\"程序类型\":1,\"名称\":\"mid\"}\n"},
+        {"代码/main.static.e.txt",
+         ".版本 2\n.程序集 main\n.子程序 mid, 整数型\n"
+         ".局部变量 x, 整数型\n"
+         "    x ＝ 1\n\n\n    x ＝ 2\n    返回 (0)\n"},
+    };
+    Status status = w13b_write_project(directory, files);
+    const std::vector<ast::StmtKind> expected = {
+        ast::StmtKind::Assign, ast::StmtKind::Empty, ast::StmtKind::Empty,
+        ast::StmtKind::Assign, ast::StmtKind::Return,
+    };
+    std::vector<std::vector<ast::StmtKind>> kinds;
+    if (status.ok()) status = blank_method_kinds(directory, kinds);
+    if (status.ok() && (kinds.size() != 1 || kinds[0] != expected)) {
+        status = fail("middle_consecutive: 输入 AST 应为 [Assign,Empty,Empty,"
+                      "Assign,Return]");
+    }
+    const std::string first_e =
+        w13b_absolute(common::path_join(directory, "first.e"));
+    if (status.ok()) {
+        auto t2e = run_cli({"t2e", directory, first_e});
+        if (t2e.code != 0) {
+            status = fail("middle_consecutive: t2e rc=" +
+                          std::to_string(t2e.code) + " err=" + t2e.err);
+        }
+    }
+    std::vector<std::array<std::uint32_t, 6>> seg1;
+    if (status.ok()) status = blank_load_sixseg(first_e, seg1);
+    const std::string text_dir = common::path_join(directory, "txt1");
+    std::string code;
+    if (status.ok()) {
+        auto e2t = run_cli({"e2t", first_e, text_dir});
+        if (e2t.code != 0) {
+            status = fail("middle_consecutive: e2t rc=" +
+                          std::to_string(e2t.code) + " err=" + e2t.err);
+        } else {
+            status = blank_read_utf8_text(
+                common::path_join(text_dir, "代码/main.static.e.txt"), code);
+        }
+    }
+    if (status.ok() &&
+        code.find("    x ＝ 1\r\n\r\n\r\n    x ＝ 2") == std::string::npos) {
+        status = fail("middle_consecutive: e2t 未保留连续 2 个空行");
+    }
+    const std::string back_e =
+        w13b_absolute(common::path_join(directory, "back.e"));
+    if (status.ok()) {
+        auto t2e = run_cli({"t2e", text_dir, back_e});
+        if (t2e.code != 0) {
+            status = fail("middle_consecutive: 回环 t2e rc=" +
+                          std::to_string(t2e.code) + " err=" + t2e.err);
+        }
+    }
+    std::vector<std::array<std::uint32_t, 6>> seg2;
+    if (status.ok()) status = blank_load_sixseg(back_e, seg2);
+    if (status.ok() && seg2 != seg1) {
+        status = fail("middle_consecutive: 回环六段不一致");
+    }
+    remove_directory_tree(directory);
+    return status;
+}
+
+// e) 方法根尾部条件块补 Empty（2026-12-18）：旧版 e2t 产物形态——方法体以
+// `.如果真 … .如果真结束` 结尾且方法根后无空行（条件块作为方法根最后一条
+// 语句）。FromTxt 必须补一条方法根 19B Empty 并把锚点登记到 seg0；与显式
+// 带方法根空行的等价文本六段完全一致。
+Status test_t2e_method_tail_condition_empty() {
+    const std::string directory = w13b_make_directory();
+    if (directory.empty()) {
+        return fail("method_tail_cond: 无法创建临时目录");
+    }
+    const std::string body =
+        ".版本 2\n.程序集 main\n"
+        ".子程序 条件尾, 整数型\n"
+        ".局部变量 x, 整数型\n"
+        "    .如果真 (x ＞ 0)\n"
+        "        x ＝ 1\n"
+        "    .如果真结束\n";
+    std::vector<std::pair<std::string, std::string>> files = {
+        {"配置.config.json", "{\"程序类型\":1,\"名称\":\"mtail\"}\n"},
+        {"代码/main.static.e.txt", body},
+    };
+    Status status = w13b_write_project(directory, files);
+    const std::string tail_e =
+        w13b_absolute(common::path_join(directory, "tail.e"));
+    if (status.ok()) {
+        auto t2e = run_cli({"t2e", directory, tail_e});
+        if (t2e.code != 0) {
+            status = fail("method_tail_cond: t2e rc=" +
+                          std::to_string(t2e.code) + " err=" + t2e.err);
+        }
+    }
+    std::vector<std::array<std::vector<std::uint8_t>, 6>> tail_segs;
+    if (status.ok()) status = blank_load_method_segments(tail_e, tail_segs);
+    if (status.ok()) {
+        if (tail_segs.size() != 1) {
+            status = fail("method_tail_cond: 方法数=" +
+                          std::to_string(tail_segs.size()));
+        } else {
+            const auto& seg0 = tail_segs[0][0];
+            const auto& seg5 = tail_segs[0][5];
+            if (seg0.size() != 12) {
+                status = fail("method_tail_cond: seg0 长度=" +
+                              std::to_string(seg0.size()) +
+                              "（期望 12：块头 + 块内赋值 + 方法根 Empty）");
+            } else if (blank_u32_at(seg0, 0) != 0 ||
+                       blank_u32_at(seg0, 8) !=
+                           static_cast<std::uint32_t>(seg5.size() - 19)) {
+                status = fail("method_tail_cond: seg0 末尾锚点未指向方法根 "
+                              "Empty");
+            } else if (!blank_ends_with_empty19(seg5)) {
+                status = fail("method_tail_cond: 方法根结尾缺少 19B Empty");
+            } else if (seg5.size() < 21 || seg5[seg5.size() - 21] != 0x52 ||
+                       seg5[seg5.size() - 20] != 0x73) {
+                status = fail("method_tail_cond: 19B Empty 未紧接 .如果真结束 "
+                              "(52 73)");
+            }
+        }
+    }
+    // 等价文本：方法尾显式空行 → parse_block 生成 Empty 语句；六段应一致。
+    std::vector<std::array<std::vector<std::uint8_t>, 6>> root_segs;
+    if (status.ok()) {
+        files[1].second = body + "\n";
+        status = w13b_write_project(directory, files);
+    }
+    const std::string root_e =
+        w13b_absolute(common::path_join(directory, "root.e"));
+    if (status.ok()) {
+        auto t2e = run_cli({"t2e", directory, root_e});
+        if (t2e.code != 0) {
+            status = fail("method_tail_cond: 显式空行 t2e rc=" +
+                          std::to_string(t2e.code) + " err=" + t2e.err);
+        }
+    }
+    if (status.ok()) status = blank_load_method_segments(root_e, root_segs);
+    if (status.ok() && tail_segs != root_segs) {
+        status = fail("method_tail_cond: 无条件尾空行与显式空行六段不一致");
+    }
+    remove_directory_tree(directory);
+    return status;
+}
+
+// f) FromTxt 空方法体：IDE 要求每个子程序至少一条 19B Empty（原 1.e 的
+// `子程序1` 六段 [4,0,0,0,0,19]，seg0=[0]）；FromE (`emit-e`) 字节不变。
+Status test_t2e_empty_method_empty() {
+    const std::string directory = w13b_make_directory();
+    if (directory.empty()) return fail("empty_method: 无法创建临时目录");
+    const std::vector<std::pair<std::string, std::string>> files = {
+        {"配置.config.json", "{\"程序类型\":1,\"名称\":\"empty\"}\n"},
+        {"代码/main.static.e.txt",
+         ".版本 2\n.程序集 main\n.子程序 空, 整数型\n"},
+    };
+    Status status = w13b_write_project(directory, files);
+    const std::string empty_e =
+        w13b_absolute(common::path_join(directory, "empty.e"));
+    if (status.ok()) {
+        auto t2e = run_cli({"t2e", directory, empty_e});
+        if (t2e.code != 0) {
+            status = fail("empty_method: t2e rc=" +
+                          std::to_string(t2e.code) + " err=" + t2e.err);
+        }
+    }
+    std::vector<std::array<std::vector<std::uint8_t>, 6>> segs;
+    if (status.ok()) status = blank_load_method_segments(empty_e, segs);
+    if (status.ok()) {
+        if (segs.size() != 1) {
+            status = fail("empty_method: 方法数=" +
+                          std::to_string(segs.size()));
+        } else {
+            const auto& seg0 = segs[0][0];
+            const auto& seg5 = segs[0][5];
+            const std::array<std::size_t, 6> sizes = {
+                seg0.size(), segs[0][1].size(), segs[0][2].size(),
+                segs[0][3].size(), segs[0][4].size(), seg5.size()};
+            const std::array<std::size_t, 6> expected = {4, 0, 0, 0, 0, 19};
+            if (sizes != expected) {
+                status = fail("empty_method: 六段长度不符（期望 [4,0,0,0,0,19]）");
+            } else if (blank_u32_at(seg0, 0) != 0) {
+                status = fail("empty_method: seg0 应为 [0]");
+            } else if (seg5 != std::vector<std::uint8_t>(
+                                   kBlankEmpty19.begin(), kBlankEmpty19.end())) {
+                status = fail("empty_method: seg5 不是 19B Empty");
+            }
+        }
+    }
+    // FromE 回环：emit-e 不得再补/改写字节。
+    const std::string emitted =
+        w13b_absolute(common::path_join(directory, "emitted.e"));
+    if (status.ok()) {
+        auto emit = run_cli({"emit-e", empty_e, emitted});
+        if (emit.code != 0) {
+            status = fail("empty_method: emit-e rc=" +
+                          std::to_string(emit.code) + " err=" + emit.err);
+        }
+    }
+    if (status.ok()) {
+        auto before = common::read_all(empty_e);
+        auto after = common::read_all(emitted);
+        if (!before.ok() || !after.ok()) {
+            status = fail("empty_method: 读取 emit-e 产物失败");
+        } else if (before.value() != after.value()) {
+            status = fail("empty_method: FromE 回环被改写");
+        }
+    }
+    remove_directory_tree(directory);
+    return status;
+}
+
+// g) 用户 1.e 旧版 e2t 输出形态端到端（2026-12-18）：方法1 条件块内调用 +
+// 块内空行 + `.如果真结束`，其后仅方法间分隔空行；空方法体 `.子程序 子程序1`
+// 在文件尾无空行。t2e 后六段对齐原 1.e：
+//   __启动窗口_创建完毕 [16,9,0,4,0,121]（seg0=[0,54,81,102]）
+//   子程序1             [4,0,0,0,0,19]
+Status test_t2e_user_shape_old_e2t() {
+    const std::string directory = w13b_make_directory();
+    if (directory.empty()) return fail("user_shape: 无法创建临时目录");
+    const std::vector<std::pair<std::string, std::string>> files = {
+        {"配置.config.json", "{\"程序类型\":1,\"名称\":\"user1\"}\n"},
+        {"代码/main.static.e.txt",
+         ".版本 2\n"
+         ".支持库 krnln\n"
+         "\n"
+         ".程序集 窗口程序集_启动窗口\n"
+         "\n"
+         ".子程序 __启动窗口_创建完毕\n"
+         ".局部变量 a, 整数型\n"
+         "    .如果真 (a ＝ 0)\n"
+         "        输出调试文本 (“aa”)\n"
+         "\n"
+         "    .如果真结束\n"
+         "\n"
+         ".子程序 子程序1\n"},
+    };
+    Status status = w13b_write_project(directory, files);
+    const std::string out_e =
+        w13b_absolute(common::path_join(directory, "user1.e"));
+    if (status.ok()) {
+        auto t2e = run_cli({"t2e", directory, out_e});
+        if (t2e.code != 0) {
+            status = fail("user_shape: t2e rc=" +
+                          std::to_string(t2e.code) + " err=" + t2e.err);
+        }
+    }
+    std::vector<std::array<std::vector<std::uint8_t>, 6>> segs;
+    if (status.ok()) status = blank_load_method_segments(out_e, segs);
+    if (status.ok()) {
+        if (segs.size() != 2) {
+            status = fail("user_shape: 方法数=" + std::to_string(segs.size()));
+        } else {
+            const std::array<std::size_t, 6> a = {
+                segs[0][0].size(), segs[0][1].size(), segs[0][2].size(),
+                segs[0][3].size(), segs[0][4].size(), segs[0][5].size()};
+            const std::array<std::size_t, 6> b = {
+                segs[1][0].size(), segs[1][1].size(), segs[1][2].size(),
+                segs[1][3].size(), segs[1][4].size(), segs[1][5].size()};
+            const std::array<std::size_t, 6> want_a = {16, 9, 0, 4, 0, 121};
+            const std::array<std::size_t, 6> want_b = {4, 0, 0, 0, 0, 19};
+            const std::vector<std::uint8_t> want_seg0 = {
+                0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00,
+                0x51, 0x00, 0x00, 0x00, 0x66, 0x00, 0x00, 0x00};
+            if (a != want_a) {
+                status = fail("user_shape: 方法1 六段长度不符（期望 "
+                              "[16,9,0,4,0,121]）");
+            } else if (b != want_b) {
+                status = fail("user_shape: 方法2 六段长度不符（期望 "
+                              "[4,0,0,0,0,19]）");
+            } else if (segs[0][0] != want_seg0) {
+                status = fail("user_shape: 方法1 seg0 锚点不符（期望 "
+                              "[0,54,81,102]）");
+            } else if (!blank_ends_with_empty19(segs[0][5]) ||
+                       segs[0][5].size() < 21 ||
+                       segs[0][5][segs[0][5].size() - 21] != 0x52 ||
+                       segs[0][5][segs[0][5].size() - 20] != 0x73) {
+                status = fail("user_shape: 方法1 方法根结尾缺少 "
+                              "`52 73` + 19B Empty");
+            } else if (segs[1][5] !=
+                       std::vector<std::uint8_t>(kBlankEmpty19.begin(),
+                                                 kBlankEmpty19.end())) {
+                status = fail("user_shape: 方法2 seg5 不是 19B Empty");
+            }
+        }
+    }
+    remove_directory_tree(directory);
+    return status;
+}
+
+// d) 严格模式（`.空语句` 标记）回环：方法间分隔空行不会被当作 `.空语句`，
+// 方法体 Empty 数量/位置与六段不变。
+Status test_strict_empty_roundtrip() {
+    const std::string directory = w13b_make_directory();
+    if (directory.empty()) return fail("strict_empty: 无法创建临时目录");
+    const std::vector<std::pair<std::string, std::string>> files = {
+        {"配置.config.json", "{\"程序类型\":1,\"名称\":\"strict\"}\n"},
+        {"代码/main.static.e.txt",
+         ".版本 2\n.程序集 main\n"
+         ".子程序 first, 整数型\n"
+         "    返回 (0)\n"
+         "    .空语句\n"
+         "    .空语句\n"
+         "\n"
+         ".子程序 second, 整数型\n"
+         "    .空语句\n"
+         "    返回 (0)\n"},
+    };
+    Status status = w13b_write_project(directory, files);
+    const std::string base_e =
+        w13b_absolute(common::path_join(directory, "base.e"));
+    if (status.ok()) {
+        auto t2e = run_cli({"t2e", directory, base_e});
+        if (t2e.code != 0) {
+            status = fail("strict_empty: t2e rc=" + std::to_string(t2e.code) +
+                          " err=" + t2e.err);
+        }
+    }
+    std::vector<std::array<std::uint32_t, 6>> seg1;
+    if (status.ok()) status = blank_load_sixseg(base_e, seg1);
+    const std::string text_dir = common::path_join(directory, "txt");
+    std::string code;
+    if (status.ok()) {
+        auto e2t = run_cli({"e2t", "--strict", base_e, text_dir});
+        if (e2t.code != 0) {
+            status = fail("strict_empty: e2t --strict rc=" +
+                          std::to_string(e2t.code) + " err=" + e2t.err);
+        } else {
+            status = blank_read_utf8_text(
+                common::path_join(text_dir, "代码/00000_main.static.e.txt"),
+                code);
+        }
+    }
+    if (status.ok()) {
+        std::size_t count = 0;
+        for (std::size_t pos = 0;
+             (pos = code.find(".空语句", pos)) != std::string::npos;
+             pos += 4) {
+            ++count;
+        }
+        if (count != 3) {
+            status = fail("strict_empty: 严格 e2t 应恰好 3 条 .空语句，实际 " +
+                          std::to_string(count));
+        }
+    }
+    const std::string back_e =
+        w13b_absolute(common::path_join(directory, "back.e"));
+    if (status.ok()) {
+        auto t2e = run_cli({"t2e", text_dir, back_e});
+        if (t2e.code != 0) {
+            status = fail("strict_empty: 回环 t2e rc=" +
+                          std::to_string(t2e.code) + " err=" + t2e.err);
+        }
+    }
+    std::vector<std::array<std::uint32_t, 6>> seg2;
+    if (status.ok()) status = blank_load_sixseg(back_e, seg2);
+    if (status.ok() && seg2 != seg1) {
+        status = fail("strict_empty: 严格回环六段不一致");
+    }
+    remove_directory_tree(directory);
+    return status;
 }
 
 // 3.e 内嵌向量：IDE 保存的 `_启动子程序`/`子程序1` 六段。文本来自
@@ -11215,6 +11859,21 @@ constexpr TestCase kW13BTests[] = {
     {"blank_line_empty_ast", TestGroup::kEmit, &test_blank_line_empty_ast},
     {"blank_line_empty_sixseg", TestGroup::kCli,
      &test_blank_line_empty_sixseg},
+    {"tail_empty_single_method", TestGroup::kCli,
+     &test_tail_empty_single_method},
+    {"tail_empty_multi_method", TestGroup::kCli,
+     &test_tail_empty_multi_method},
+    {"middle_consecutive_empty_roundtrip", TestGroup::kCli,
+     &test_middle_consecutive_empty_roundtrip},
+    // 2026-12-18：FromTxt 方法根条件块尾 Empty / 空方法 19B Empty / 用户形态。
+    {"t2e_method_tail_condition_empty", TestGroup::kCli,
+     &test_t2e_method_tail_condition_empty},
+    {"t2e_empty_method_empty", TestGroup::kCli,
+     &test_t2e_empty_method_empty},
+    {"t2e_user_shape_old_e2t", TestGroup::kCli,
+     &test_t2e_user_shape_old_e2t},
+    {"strict_empty_roundtrip", TestGroup::kCli,
+     &test_strict_empty_roundtrip},
     {"ide3_blank_sixseg", TestGroup::kCli, &test_ide3_blank_sixseg, true},
     {"b104_negative_literal_fold", TestGroup::kCli,
      &test_b104_negative_literal_fold},
