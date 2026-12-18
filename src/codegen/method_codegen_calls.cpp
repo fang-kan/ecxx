@@ -2791,6 +2791,10 @@ common::Status emit_user_call_impl(
     std::vector<const ClassLayout*> param_classes;
     // W24：窗口/控件/菜单对象形参（8B {窗口对象 TAG, 自身/控件/菜单 TAG}）。
     std::vector<bool> param_objects;
+    // ECL 外部 ABI（EPK 派发）：支持库数据类型形参（如 e2ee `网站服务器`）
+    // 传调用方 4B 槽地址（引用语义；被调方解引用取对象指针），不是按
+    // 整数型传槽值。
+    std::vector<bool> param_library_objects;
     // comp_ref：组件型 `参考` 形参（4B 调用方 8B 组件槽地址）。
     std::vector<bool> param_component_refs;
     // R26-C4：成员数组实参的真实 owner=1 槽在形参帧之上的预留区（每槽
@@ -2836,6 +2840,7 @@ common::Status emit_user_call_impl(
     param_objects.reserve(target->params.count);
     // 按形参下标标记（其余分支不逐个 push，容量先按形参数固定）。
     param_component_refs.assign(target->params.count, false);
+    param_library_objects.assign(target->params.count, false);
     param_member_owner_slot.assign(target->params.count, 0xFFFFFFFFu);
     param_array_temp_off.assign(target->params.count, 0xFFFFFFFFu);
     param_array_inline_off.assign(target->params.count, 0xFFFFFFFFu);
@@ -3320,6 +3325,51 @@ common::Status emit_user_call_impl(
                 (struct_optional ? 4u : 0u));
             param_optional.push_back(struct_optional);
             continue;
+        }
+        if (is_epk && !param_arrays[i]) {
+            // ECL 外部 ABI：支持库数据类型形参（非组件/元素/枚举/结构/类，
+            // 如 e2ee `网站服务器`、`存取列表`）传调用方 4B 槽地址（引用
+            // 语义）；EPK 被调方（ECL 编译）经 `[ebp+n]` 槽地址解引用取
+            // 对象指针。ecxx 旧实现按整数型传槽值（对象指针），被调方再
+            // 解引用得到垃圾 → `全局_连接池.创建(http服务器,…)` 崩在
+            // e2ee 内部（e2ee_request_CacheProxy_CacheGetList）。
+            const std::uint32_t lib_code = decl.type & ~0x20000000u;
+            const std::uint32_t lib_high = (lib_code >> 16) & 0xFFFFu;
+            if ((lib_code & 0x80000000u) == 0 && lib_high >= 2u &&
+                lib_high < 0x8000u && lib_high != 0x41u &&
+                lib_high != 0x49u &&
+                support_object_kind(ctx, lib_code) ==
+                    SupportObjectKind::None) {
+                param_types.push_back(ValueType::Int);
+                param_flags.push_back(decl.flags);
+                param_element_sizes.push_back(0);
+                param_structs.push_back(false);
+                param_struct_layouts.push_back(nullptr);
+                param_classes.push_back(nullptr);
+                param_objects.push_back(false);
+                param_library_objects[i] = true;
+                const bool lib_optional = (decl.flags & 4u) != 0;
+                bool direct = false;
+                if (i < args.count) {
+                    const ast::ExprId id =
+                        ctx.program.arena.expr_children[args.begin + i];
+                    const ast::Expr* arg = ast::expr_at(ctx.program, id);
+                    direct = arg != nullptr && !is_empty_literal(ctx, id) &&
+                             (arg->kind == ast::ExprKind::RefExpr ||
+                              arg->kind == ast::ExprKind::Member ||
+                              arg->kind == ast::ExprKind::Index);
+                }
+                call_bytes += 4 + (lib_optional ? 4u : 0u);
+                if (temp_spill && !direct) {
+                    param_temp_off[i] = temp_extra_bytes;
+                    temp_extra_bytes += 4u;
+                }
+                param_actual_bytes.push_back(
+                    (temp_spill ? 4u : (direct ? 4u : 8u)) +
+                    (lib_optional ? 4u : 0u));
+                param_optional.push_back(lib_optional);
+                continue;
+            }
         }
         const ValueType type = value_type_from_code(decl.type);
         // G3-B：ECL 导出方法的文本形参是“调用方 4B 文本槽地址”（被调方
@@ -4695,6 +4745,85 @@ common::Status emit_user_call_impl(
                 call_bytes += 4;
             }
             owned_class_param_indices.push_back(i);
+            continue;
+        }
+        if (param_library_objects[i]) {
+            // 支持库数据类型形参（EPK 外部 ABI）：左值实参压调用方 4B
+            // 槽地址（引用语义，对象指针在槽内）；省略/空值物化内容 0 的
+            // 4B 临时槽并压槽地址；非左值求值后写入临时槽再压槽地址。
+            if (i >= args.count) {
+                if ((param_flags[i] & 4u) == 0) {
+                    return common::Status::failure(
+                        "codegen: too few arguments for method " +
+                        method_display_name(*target) + " (expected " +
+                        std::to_string(target->params.count) + ", got " +
+                        std::to_string(args.count) + ")");
+                }
+                if (temp_spill) {
+                    const std::int32_t off = temp_spill_offset_here(i);
+                    ctx.emitter.lea_r32_mem(Reg::eax, mem(Reg::esp, off));
+                    ctx.emitter.mov_mem_imm32(mem(Reg::eax), 0);
+                    ctx.emitter.push_r32(Reg::eax);
+                } else {
+                    ctx.emitter.sub_r32_imm32(Reg::esp, 4);
+                    ctx.emitter.mov_mem_imm32(mem(Reg::esp), 0);
+                    ctx.emitter.mov_r32_r32(Reg::eax, Reg::esp);
+                    ctx.emitter.push_r32(Reg::eax);
+                    call_bytes += 4;
+                }
+                continue;
+            }
+            const ast::ExprId arg_id =
+                ctx.program.arena.expr_children[args.begin + i];
+            if (is_empty_literal(ctx, arg_id)) {
+                if ((param_flags[i] & 4u) == 0) {
+                    return common::Status::failure(
+                        "codegen: 支持库对象参数 " + std::to_string(i) +
+                        " of method " + method_display_name(*target) +
+                        " 不接受空值实参");
+                }
+                if (temp_spill) {
+                    const std::int32_t off = temp_spill_offset_here(i);
+                    ctx.emitter.lea_r32_mem(Reg::eax, mem(Reg::esp, off));
+                    ctx.emitter.mov_mem_imm32(mem(Reg::eax), 0);
+                    ctx.emitter.push_r32(Reg::eax);
+                } else {
+                    ctx.emitter.sub_r32_imm32(Reg::esp, 4);
+                    ctx.emitter.mov_mem_imm32(mem(Reg::esp), 0);
+                    ctx.emitter.mov_r32_r32(Reg::eax, Reg::esp);
+                    ctx.emitter.push_r32(Reg::eax);
+                    call_bytes += 4;
+                }
+                continue;
+            }
+            const ast::Expr* arg = ast::expr_at(ctx.program, arg_id);
+            if (arg != nullptr &&
+                (arg->kind == ast::ExprKind::RefExpr ||
+                 arg->kind == ast::ExprKind::Member ||
+                 arg->kind == ast::ExprKind::Index)) {
+                if (auto status =
+                        emit_storage_address(ctx, arg_id, Reg::eax, 0);
+                    !status.ok()) {
+                    return status;
+                }
+                ctx.emitter.push_r32(Reg::eax);
+                continue;
+            }
+            if (auto status = emit_expr(ctx, arg_id, 0); !status.ok()) {
+                return status;
+            }
+            if (temp_spill) {
+                const std::int32_t off = temp_spill_offset_here(i);
+                ctx.emitter.lea_r32_mem(Reg::edx, mem(Reg::esp, off));
+                ctx.emitter.mov_mem_r32(mem(Reg::edx), Reg::eax);
+                ctx.emitter.push_r32(Reg::edx);
+            } else {
+                ctx.emitter.sub_r32_imm32(Reg::esp, 4);
+                ctx.emitter.mov_mem_r32(mem(Reg::esp), Reg::eax);
+                ctx.emitter.mov_r32_r32(Reg::eax, Reg::esp);
+                ctx.emitter.push_r32(Reg::eax);
+                call_bytes += 4;
+            }
             continue;
         }
         if (param_structs[i]) {

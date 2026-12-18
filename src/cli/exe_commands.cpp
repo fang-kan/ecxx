@@ -1959,9 +1959,40 @@ common::Result<ast::Program> load_exe_program_e(
                 }
             }
             if (!check_events.empty()) {
+                auto by_tag_lookup = make_window_event_method_lookup(
+                    model::WindowSet{}, check_events);
+                // 空 WindowSet 没有窗口名→TAG 表：用前面从 0x400 收集的
+                // window_objects 补上，供 reachable_methods 按名查询启动
+                // 窗口 `_启动窗口` 的事件方法（窗口程序入口根）。
+                auto window_tags = std::make_shared<std::unordered_map<
+                    std::string, std::pair<std::uint32_t, std::uint32_t>>>();
+                window_tags->reserve(check_options.window_objects.size());
+                for (const auto& entry : check_options.window_objects) {
+                    if (entry.second.object_tag != 0 ||
+                        entry.second.self_tag != 0) {
+                        (*window_tags)[entry.first] = {
+                            entry.second.object_tag, entry.second.self_tag};
+                    }
+                }
                 check_options.window_event_methods =
-                    make_window_event_method_lookup(model::WindowSet{},
-                                                    check_events);
+                    [by_tag_lookup = std::move(by_tag_lookup),
+                     window_tags](std::uint32_t tag, std::string_view name)
+                        -> std::vector<std::uint32_t> {
+                    if (tag == 0 && !name.empty()) {
+                        const auto found =
+                            window_tags->find(std::string(name));
+                        if (found != window_tags->end()) {
+                            for (const std::uint32_t candidate :
+                                 {found->second.first,
+                                  found->second.second}) {
+                                if (candidate == 0) continue;
+                                auto methods = by_tag_lookup(candidate, {});
+                                if (!methods.empty()) return methods;
+                            }
+                        }
+                    }
+                    return by_tag_lookup(tag, name);
+                };
                 // B123：事件方法的空白 `返回 ()` ECL 接受（返回类型来自
                 // 事件签名），直接按 0x0A 事件记录的方法 TAG 判定。
                 check_options.event_method_tags =

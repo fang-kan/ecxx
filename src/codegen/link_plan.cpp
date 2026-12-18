@@ -1740,6 +1740,40 @@ private:
     }
 
     // ECL 内联汇编按 `mov r,[r]; mov r,[r]; add r,8` 读 vtable 方法表。
+    // ECL 对齐：识别“把对象头当 vtable、按槽间接调用”的置入代码，
+    // 形如 L_读写锁.退出写锁 的 `mov ecx,[edx-4]; call [ecx+0xC]`（ECL 下
+    // 该槽是真实 Wake 实现）。只认“先从非 ebp/esp 基址取寄存器，再经同一
+    // 寄存器 call/jmp [reg+disp]”的紧邻序列，避免把普通 `call [eax]`/数据
+    // 误判成 vtable 槽调用而大范围整类保留（ZIP 类会暴露 RawStmt 缺口）。
+    static bool inline_asm_vtable_slot_call(
+        const std::vector<std::uint8_t>& bytes) {
+        const std::size_t n = bytes.size();
+        for (std::size_t i = 0; i + 1 < n; ++i) {
+            if (bytes[i] != 0x8B) continue;  // mov r32, r/m32
+            const std::uint8_t modrm = bytes[i + 1];
+            if ((modrm & 0xC0u) == 0xC0u) continue;  // 寄存器→寄存器
+            const std::uint8_t rm = static_cast<std::uint8_t>(modrm & 7u);
+            if (rm == 4u || rm == 5u) continue;  // SIB / ebp 基址不参与
+            const std::uint8_t dst =
+                static_cast<std::uint8_t>((modrm >> 3) & 7u);
+            const std::size_t end = std::min(n - 1, i + 16);
+            for (std::size_t j = i + 2; j < end; ++j) {
+                if (bytes[j] != 0xFF) continue;
+                const std::uint8_t modrm2 = bytes[j + 1];
+                const std::uint8_t reg2 =
+                    static_cast<std::uint8_t>((modrm2 >> 3) & 7u);
+                if (reg2 != 2u && reg2 != 4u) continue;  // call / jmp r/m32
+                if ((modrm2 & 0xC0u) == 0xC0u) continue;
+                const std::uint8_t rm2 =
+                    static_cast<std::uint8_t>(modrm2 & 7u);
+                if (rm2 == 4u || rm2 == 5u) continue;
+                if (rm2 != dst) continue;
+                return true;
+            }
+        }
+        return false;
+    }
+
     static bool inline_asm_reads_vtable(
         const std::vector<std::uint8_t>& bytes) {
         const std::size_t n = bytes.size();
@@ -1785,7 +1819,10 @@ private:
 
     void finalize_inline_asm(const ast::Method& method,
                              const std::vector<std::uint8_t>& bytes) {
-        if (!inline_asm_reads_vtable(bytes)) return;
+        if (!inline_asm_reads_vtable(bytes) &&
+            !inline_asm_vtable_slot_call(bytes)) {
+            return;
+        }
         // helper 自身（已按原始名/名字识别）不按内联汇编兜底——它的
         // 目标类由各调用点解析；否则会把所有已用类整类保留。
         if (dynamic_helper_tags_.find(method.tag) !=

@@ -420,15 +420,16 @@ common::Result<LinkImage> emit_link_image(
         // 绝不能跳过——跳过会改变后续所有 import index 与 @reloc1 表 2。
         std::string func_name = call.func_name;
         // 易语言 DLL 命令名约定：
-        //   "@abs"      → 前导 '@' 表示 cdecl，导入名是 "abs"；
-        //   "Func@12"   → 末尾 '@数字' 是 stdcall 修饰，导入名是 "Func"。
+        //   "@abs"  → 前导 '@' 表示 cdecl，导入名是 "abs"；
+        //   "CN_Tun_Init@8" → 末尾 '@数字' 是 stdcall 修饰，ECL 原样保留
+        //   为 GetProcAddress 的名字（导出表里就是修饰名）。
         // 旧实现从首个 '@' 截断，会把 "@_wtoi64" 变成空名（PDFPrint 实测
-        // ECL 写入 ntdll.dll!​_wtoi64，ecxx 曾写成空字符串）。
+        // ECL 写入 ntdll.dll!​_wtoi64，ecxx 曾写成空字符串）；后半段
+        // 截断 '@数字' 同样错：ECL 编译 master_1217_zhhy.e 的 DLL 命令表
+        // 写入 `CN_Tun_Init@8`（tun_client.dll 导出名带修饰），ecxx 截成
+        // `CN_Tun_Init` 导致运行期报“无法找到…输出命令 CN_Tun_Init”。
         if (!func_name.empty() && func_name.front() == '@') {
             func_name.erase(func_name.begin());
-        } else {
-            const std::size_t at = func_name.find('@');
-            if (at != std::string::npos) func_name.resize(at);
         }
         ImportPair pair;
         pair.dll_offset = intern_name(dll_name_offsets, call.dll_name);

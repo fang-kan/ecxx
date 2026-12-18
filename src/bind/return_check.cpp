@@ -3686,10 +3686,12 @@ std::vector<std::uint8_t> reachable_methods(const ast::Program& program,
     };
 
     // 精确名匹配：`启动子程序`（无下划线）不是 ECL 的编译根。
+    bool has_entry_sub = false;
     for (std::uint32_t i = 0; i < program.methods.size(); ++i) {
         if (ast::string_at(program, program.methods[i].name) ==
             "_启动子程序") {
             push(i);
+            has_entry_sub = true;
             break;
         }
     }
@@ -3703,6 +3705,17 @@ std::vector<std::uint8_t> reachable_methods(const ast::Program& program,
         if (found_method == tables.method_by_tag.end()) return;
         push(found_method->second);
     };
+    // 窗口程序入口：没有 `_启动子程序` 时，唯一的 `_启动窗口` 由系统
+    // 自动载入（与 CLI 入口规则二选一一致），其绑定的事件方法（窗口/控件
+    // 事件）是编译根，再沿调用图传播。ECL 对这类事件方法体同样做赋值/
+    // 返回/实参类型检查（1.e 实测：事件调用子程序内 `子程序指针 ＝ 0`
+    // 报 10044）。有 `_启动子程序` 时窗口不自动载入，仍只认可达 `载入`。
+    if (!has_entry_sub && options.window_event_methods) {
+        for (const std::uint32_t tag :
+             options.window_event_methods(0, "_启动窗口")) {
+            push_method_tag(tag);
+        }
+    }
     while (!queue.empty()) {
         const std::uint32_t index = queue.back();
         queue.pop_back();

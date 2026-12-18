@@ -3315,6 +3315,23 @@ common::Status emit_library_call(Context& ctx, const ast::Ref& ref, const ast::R
                 dt = kDtSubPtr;
             }
         }
+        // 形参声明为本库类型表 1 基下标（高 16 位为 0 的小值；如 e2ee
+        // `创建` 的 `服务器对象`=1 → 网站服务器、`对象映射中心`=7）：
+        // ECL 把实参变量的真实库类型码写进 MDATA.dt（`全局_服务器` →
+        // 0x00070001），而不是默认的整数型 0x80000301。B134 只覆盖了
+        // AS_RECEIVE_VAR 接收形参，普通库对象实参同样按实际类型码传。
+        if ((declared >> 16) == 0 && declared != 0) {
+            auto actual_code = expression_type_code(ctx, id, 0);
+            if (actual_code.ok()) {
+                const std::uint32_t actual =
+                    actual_code.value() & ~0x20000000u;
+                if (actual != 0 && (actual >> 16) != 0 &&
+                    (actual & 0x80000000u) == 0) {
+                    dt = runtime_type_code(ctx, actual);
+                }
+            }
+        }
+        ctx.emitter.mov_mem_imm32(mem(Reg::esp, slot + 8), dt);
         ctx.emitter.mov_mem_imm32(mem(Reg::esp, slot + 8), dt);
         // C9-5：库命令的通用型实参（declared==ALL）按实际三值传 12B
         // MDATA {lo,hi,dt}（ECL p9/p10：取运行时数据类型 等拿到真实 dt）。

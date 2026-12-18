@@ -1405,7 +1405,9 @@ common::Result<GeneratedMethod> generate_method_ex_impl(
         plan_loop_temps(ctx, method.body, 0);
         plan_find_file_slots(ctx, method.body, 0);
         // class-model 2a：临时接收者隐藏槽必须排在 loop/find 之后。
-        plan_class_receiver_slots(ctx, method.body, 0);
+        if (!method_has_inline_machine_code(ctx.program, method)) {
+            plan_class_receiver_slots(ctx, method.body, 0);
+        }
     }
     ctx.layout.stack_size += ctx.loop_temp_bytes;
     ctx.layout.stack_size += ctx.find_file_slot_bytes;
