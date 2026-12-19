@@ -2518,6 +2518,56 @@ Status test_w50j_member_array_assign_sources() {
     return status;
 }
 
+// 数组返回调用（`分割文本`/`分割字节集`）整体赋给普通局部/程序集数组
+// 变量：返回块所有权直接转入目标槽（不克隆、释放目标旧块），覆盖文本与
+// 字节集元素、局部与程序集变量以及重复赋值。ECL 对拍：llm-infer 的
+// `词表 ＝ 分割字节集 (...)` 曾因漏判 CallExpr 落入字节集浅拷贝导致 AV。
+Status test_w50j_array_variable_call_return() {
+    const std::string directory = unique_w16a_directory();
+    if (directory.empty()) {
+        return fail("w50j array variable call: cannot create temp directory");
+    }
+    const std::string project = common::path_join(directory, "arraycall");
+    Status status = w20d_build_project(
+        project, "W50j 数组变量调用返回赋值",
+        ".程序集变量 全局词, 文本型, , \"0\"\n"
+        ".程序集变量 全局字节, 字节集, , \"0\"\n",
+        "    .局部变量 词表, 文本型, , \"0\"\n"
+        "    .局部变量 词表字节, 字节集, , \"0\"\n"
+        "    词表 ＝ 分割文本 (“aa,bb,cc”, “,”, )\n"
+        "    标准输出 (, “LT=” ＋ 到文本 (取数组成员数 (词表)) ＋ “,” ＋ "
+        "词表 [1] ＋ “,” ＋ 词表 [3] ＋ 字符 (10))\n"
+        "    词表字节 ＝ 分割字节集 (到字节集 (“aa,bb,cc”), "
+        "到字节集 (“,”), )\n"
+        "    标准输出 (, “LB=” ＋ 到文本 (取数组成员数 (词表字节)) ＋ “,” ＋ "
+        "到文本 (取字节集长度 (词表字节 [1])) ＋ “,” ＋ "
+        "到文本 (取字节集长度 (词表字节 [3])) ＋ 字符 (10))\n"
+        "    全局词 ＝ 分割文本 (“x,y”, “,”, )\n"
+        "    标准输出 (, “GT=” ＋ 到文本 (取数组成员数 (全局词)) ＋ “,” ＋ "
+        "全局词 [2] ＋ 字符 (10))\n"
+        "    全局字节 ＝ 分割字节集 (到字节集 (“pp,qqq”), "
+        "到字节集 (“,”), )\n"
+        "    标准输出 (, “GB=” ＋ 到文本 (取数组成员数 (全局字节)) ＋ “,” ＋ "
+        "到文本 (取字节集长度 (全局字节 [1])) ＋ “,” ＋ "
+        "到文本 (取字节集长度 (全局字节 [2])) ＋ 字符 (10))\n"
+        "    词表 ＝ 分割文本 (“z1,z2,z3,z4”, “,”, )\n"
+        "    标准输出 (, “L2=” ＋ 到文本 (取数组成员数 (词表)) ＋ “,” ＋ "
+        "词表 [4] ＋ 字符 (10))\n"
+        "    全局词 ＝ 分割文本 (“m,n,o”, “,”, )\n"
+        "    标准输出 (, “G2=” ＋ 到文本 (取数组成员数 (全局词)) ＋ “,” ＋ "
+        "全局词 [3] ＋ 字符 (10))\n");
+    if (status.ok()) {
+        std::string output;
+        status = w20d_compile_run(
+            "w50j_array_variable_call_return", project,
+            "LT=3,aa,cc\r\nLB=3,2,2\r\nGT=2,y\r\nGB=2,2,3\r\nL2=4,z4\r\n"
+            "G2=3,o\r\n",
+            output);
+    }
+    remove_directory_tree(directory);
+    return status;
+}
+
 // 批 3j：`寻找文件` 内联状态机。同一方法的所有调用共享一个隐藏句柄槽：
 // 首次给定文件模式返回匹配文件名，随后空模式继续；无更多匹配返回空。
 // ECL 对拍 tmp/b3j/probe-find（三次调用输出 ecl.exe / EclCaller.exe / 空）。

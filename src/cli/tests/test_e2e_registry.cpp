@@ -354,6 +354,7 @@ Status test_w39_insert_member_class();
 Status test_w50j_append_text_array_literal();
 Status test_w50j_remove_member_struct();
 Status test_w50j_member_array_assign_sources();
+Status test_w50j_array_variable_call_return();
 Status test_r33_remove_member_pos_zero_10089();
 Status test_r33_member_array_multi_remove();
 Status test_r34_get_object_type_e2e();
@@ -3921,6 +3922,8 @@ constexpr TestCase kW20DTests[] = {
      &test_w50j_remove_member_struct},
     {"w50j_member_array_assign_sources", TestGroup::kCodegen,
      &test_w50j_member_array_assign_sources},
+    {"w50j_array_variable_call_return", TestGroup::kCodegen,
+     &test_w50j_array_variable_call_return},
     // C33-1：多维 `删除成员` ECL 对拍（fixtures/r33-member-arrays）。
     {"r33_remove_member_pos_zero_10089", TestGroup::kCodegen,
      &test_r33_remove_member_pos_zero_10089},

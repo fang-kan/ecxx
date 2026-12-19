@@ -1109,6 +1109,11 @@ std::string member_array_unsupported_message(const ast::Program& program,
                                              const StructField& field);
 common::Result<ArrayRef> resolve_array_ref(Context& ctx,
                                            const ast::Expr& expr);
+// 数组返回调用判定（库命令 state bit6=0x40 或 ret_type 带 DT_IS_ARY
+// 0x20000000；用户方法返回类型同理）。非数组返回调用返回 false。
+bool call_returns_array_value(Context& ctx, const ast::Expr& expr,
+                              ValueType& element_type,
+                              std::uint32_t& element_type_code);
 // R22-R4：RefExpr 指向 0x25 局部 TAG 且槽/全局/self 均无声明时，返回带
 // 方法名/TAG/变量名/局部 TAG 的精确诊断；否则返回空串（调用方保留原诊断）。
 std::string undeclared_local_variable_message(const Context& ctx,

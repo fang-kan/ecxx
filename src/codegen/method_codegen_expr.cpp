@@ -2,6 +2,72 @@
 
 namespace ecxx::codegen {
 namespace detail {
+// 数组返回调用：库命令元数据 CMD_INFO.state bit6（0x40）表示返回数组，
+// 返回值是 ECL 数组块（`{nDims,dims...,elements...}`）。用户方法返回类型
+// 也可带 DT_IS_ARY（0x20000000）。返回 false 表示不是数组返回调用；调用方
+// 据此区分标量调用与可整体赋值的数组源。
+bool call_returns_array_value(Context& ctx, const ast::Expr& expr,
+                              ValueType& element_type,
+                              std::uint32_t& element_type_code) {
+    if (expr.kind != ast::ExprKind::CallExpr) return false;
+    const ast::Ref* ref = ast::ref_at(ctx.program, expr.ref);
+    if (ref == nullptr) return false;
+    if (ref->kind == ast::RefKind::Method) {
+        const ast::Method* method = nullptr;
+        if (ctx.options.user_methods != nullptr) {
+            const auto found = ctx.options.user_methods->by_tag.find(ref->tag);
+            if (found != ctx.options.user_methods->by_tag.end() &&
+                found->second < ctx.program.methods.size()) {
+                method = &ctx.program.methods[found->second];
+            }
+        }
+        if (method == nullptr) {
+            for (const ast::Method& candidate : ctx.program.methods) {
+                if (candidate.tag == ref->tag) {
+                    method = &candidate;
+                    break;
+                }
+            }
+        }
+        if (method == nullptr || (method->ret_type & 0x20000000u) == 0) {
+            return false;
+        }
+        element_type_code = method->ret_type & ~0x20000000u;
+        element_type = value_type_from_code(element_type_code);
+        return true;
+    }
+    if (ref->kind != ast::RefKind::Core && ref->kind != ast::RefKind::Lib) {
+        return false;
+    }
+    const libmeta::LibraryInfo* info = library_metadata_for_ref(ctx, *ref);
+    if (info == nullptr || ref->tag >= info->commands.size()) return false;
+    const libmeta::CommandInfo& command = info->commands[ref->tag];
+    const bool returns_array = (command.state & 0x40u) != 0 ||
+                               (command.ret_type & 0x20000000u) != 0;
+    if (!returns_array) return false;
+    std::uint32_t raw = command.ret_type & ~0x20000000u;
+    // 库元数据的返回类型可能是库内类型下标（如 eAPI `取系统进程列表`
+    // ret=9 = `进程信息`），与变量/参数声明同规则打包为
+    // `(lib_high << 16) | low`（同 expression_type_code 的打包规则），
+    // 否则结构元素数组的类型匹配会误判。系统类型 0x8000xxxx、0 和已带
+    // 高 16 位的类型码保持不变。
+    if (raw != 0 && (raw & 0xFFFF0000u) == 0) {
+        std::uint32_t high = 0;
+        if (ref->kind == ast::RefKind::Core) {
+            high = 1u;
+        } else if (ref->module_lib != ast::kNoModuleLibrary &&
+                   ref->module_lib < ctx.program.module_libraries.size()) {
+            high = kModuleLibTypeBase + ref->module_lib;
+        } else if (ref->lib != 0xFFFFu) {
+            high = static_cast<std::uint32_t>(ref->lib) + 1u;
+        }
+        if (high != 0) raw = (high << 16) | raw;
+    }
+    element_type_code = raw;
+    element_type = value_type_from_code(element_type_code);
+    return true;
+}
+
 namespace {
 common::Result<ValueType> infer_children(Context& ctx, const ast::Expr& expr,
                                          std::uint32_t depth,
@@ -24,9 +90,6 @@ common::Status resolve_array_literal_scalar(Context& ctx,
 common::Status emit_text_array_literal_heap(Context& ctx,
                                             const ast::Expr& expr);
 common::Status emit_array_literal(Context& ctx, const ast::Expr& expr);
-bool call_returns_array_value(Context& ctx, const ast::Expr& expr,
-                              ValueType& element_type,
-                              std::uint32_t& element_type_code);
 common::Status emit_expr_node(Context& ctx, ast::ExprId id,
                               std::uint32_t depth);
 TextOwner default_text_owner(Context& ctx, ast::ExprId id);
@@ -335,54 +398,6 @@ common::Status emit_array_literal(Context& ctx, const ast::Expr& expr) {
 // RHS 为数组字面量时按目标元素类型构造静态块；否则必须是数组变量/成员，
 // 元素宽必须一致（Int/Bool 互通）。顺序：先克隆（自赋值安全）→ 释放目标
 // 旧块 → 写回槽。新块维头来自 RHS 运行期头，因此目标维数可随之改变。
-// 数组返回调用：库命令元数据 CMD_INFO.state bit6（0x40）表示返回数组，
-// 返回值是 ECL 数组块（`{nDims,dims...,elements...}`）。用户方法返回类型
-// 也可带 DT_IS_ARY（0x20000000）。返回 false 表示不是数组返回调用；调用方
-// 据此区分标量调用与可整体赋值的数组源。
-bool call_returns_array_value(Context& ctx, const ast::Expr& expr,
-                              ValueType& element_type,
-                              std::uint32_t& element_type_code) {
-    if (expr.kind != ast::ExprKind::CallExpr) return false;
-    const ast::Ref* ref = ast::ref_at(ctx.program, expr.ref);
-    if (ref == nullptr) return false;
-    if (ref->kind == ast::RefKind::Method) {
-        const ast::Method* method = nullptr;
-        if (ctx.options.user_methods != nullptr) {
-            const auto found = ctx.options.user_methods->by_tag.find(ref->tag);
-            if (found != ctx.options.user_methods->by_tag.end() &&
-                found->second < ctx.program.methods.size()) {
-                method = &ctx.program.methods[found->second];
-            }
-        }
-        if (method == nullptr) {
-            for (const ast::Method& candidate : ctx.program.methods) {
-                if (candidate.tag == ref->tag) {
-                    method = &candidate;
-                    break;
-                }
-            }
-        }
-        if (method == nullptr || (method->ret_type & 0x20000000u) == 0) {
-            return false;
-        }
-        element_type_code = method->ret_type & ~0x20000000u;
-        element_type = value_type_from_code(element_type_code);
-        return true;
-    }
-    if (ref->kind != ast::RefKind::Core && ref->kind != ast::RefKind::Lib) {
-        return false;
-    }
-    const libmeta::LibraryInfo* info = library_metadata_for_ref(ctx, *ref);
-    if (info == nullptr || ref->tag >= info->commands.size()) return false;
-    const libmeta::CommandInfo& command = info->commands[ref->tag];
-    const bool returns_array = (command.state & 0x40u) != 0 ||
-                               (command.ret_type & 0x20000000u) != 0;
-    if (!returns_array) return false;
-    element_type_code = command.ret_type & ~0x20000000u;
-    element_type = value_type_from_code(element_type_code);
-    return true;
-}
-
 // 发射常量值（`#名称`）。`.e` 字面量把常量编码为 Literal/Const + ref；
 // txt 直接产生 RefExpr/Constant。两条通路共用本 helper，按常量声明类型
 // 复用标量路径（Int/Bool/Double/Date/Text/ByteSet）。
@@ -3713,7 +3728,52 @@ common::Status emit_array_variable_assign(Context& ctx, ast::ExprId target_id,
             "codegen: 数组整体赋值缺少右侧表达式");
     }
     bool literal_heap = false;
-    if (value->kind == ast::ExprKind::Array) {
+    bool owned_call = false;
+    if (value->kind == ast::ExprKind::CallExpr) {
+        // 数组返回调用（如 `分割文本(...)`/`分割字节集(...)`）：返回块是
+        // 调用方拥有的独立堆块，ECL 直接把所有权转入目标数组（不克隆、
+        // 不释放源）。文本/字节集元素指针属于该块，随目标槽在后续释放。
+        ValueType source_element = ValueType::Int;
+        std::uint32_t source_element_code = 0;
+        if (!call_returns_array_value(ctx, *value, source_element,
+                                      source_element_code)) {
+            return common::Status::failure(
+                "codegen: 数组整体赋值需要数组源（右侧调用不返回数组，"
+                "offset=" +
+                std::to_string(value->offset) + "）");
+        }
+        // 结构/类元素（含支持库数据类型数组，如 eAPI `取系统进程列表`
+        // 返回 `进程信息[]`）：按打包后的元素类型码精确匹配；标量元素仍
+        // 按 ValueType 匹配（Int/Bool 互通等）。
+        const std::uint32_t target_code =
+            array.element_type_code & ~0x20000000u;
+        const std::uint32_t source_code =
+            source_element_code & ~0x20000000u;
+        const bool source_is_struct =
+            ctx.data_layout.find_struct(source_code) != nullptr;
+        const bool source_is_class =
+            ctx.data_layout.find_class(source_code) != nullptr;
+        bool element_match = true;
+        if (array.element_is_struct || source_is_struct) {
+            element_match = array.element_is_struct &&
+                            target_code == source_code;
+        } else if (array.element_is_class || source_is_class) {
+            element_match = array.element_is_class &&
+                            target_code == source_code;
+        } else {
+            element_match = array.element_type == source_element;
+        }
+        if (!element_match) {
+            return common::Status::failure(
+                "codegen: 数组整体赋值元素类型不匹配（目标码 " +
+                tag_hex(target_code) + "，源码 " +
+                tag_hex(source_code) + "）");
+        }
+        if (auto status = emit_expr(ctx, value_id, 0); !status.ok()) {
+            return status;
+        }
+        owned_call = true;
+    } else if (value->kind == ast::ExprKind::Array) {
         if (value->u8b ==
             static_cast<std::uint8_t>(ast::ArrayHint::ByteSet)) {
             return common::Status::failure(
@@ -3828,6 +3888,20 @@ common::Status emit_array_variable_assign(Context& ctx, ast::ExprId target_id,
     } else {
         return common::Status::failure(
             "codegen: 数组整体赋值需要数组源（右侧不是数组变量或字面量）");
+    }
+
+    if (owned_call) {
+        // eax 已是调用方拥有的独立堆块：保存新块 → 释放目标旧块及元素 →
+        // 写槽并置 owned=1。
+        ctx.emitter.push_r32(Reg::eax);
+        if (auto status = emit_release_owned_with_elements(ctx, array);
+            !status.ok()) {
+            return status;
+        }
+        ctx.emitter.pop_r32(Reg::eax);
+        emit_array_store_block(ctx, array, Reg::eax);
+        emit_array_owned_set(ctx, array, 1);
+        return {};
     }
 
     if (literal_heap) {

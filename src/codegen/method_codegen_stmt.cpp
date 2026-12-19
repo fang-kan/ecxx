@@ -3329,10 +3329,21 @@ common::Status emit_assign(Context& ctx, const ast::Stmt& stmt) {
          target_expr->kind == ast::ExprKind::Member)) {
         const ast::Expr* value_expr =
             ast::expr_at(ctx.program, stmt.expr_b);
-        if (value_expr != nullptr &&
+        bool value_is_array_source =
+            value_expr != nullptr &&
             (value_expr->kind == ast::ExprKind::Array ||
              value_expr->kind == ast::ExprKind::RefExpr ||
-             value_expr->kind == ast::ExprKind::Member)) {
+             value_expr->kind == ast::ExprKind::Member);
+        // 数组返回调用（`分割文本`/`分割字节集` 等）返回调用方拥有的数组块，
+        // 必须走数组整体赋值路径，不能落入标量/字节集赋值把块头当数据。
+        if (!value_is_array_source && value_expr != nullptr &&
+            value_expr->kind == ast::ExprKind::CallExpr) {
+            ValueType element_type = ValueType::Int;
+            std::uint32_t element_type_code = 0;
+            value_is_array_source = call_returns_array_value(
+                ctx, *value_expr, element_type, element_type_code);
+        }
+        if (value_is_array_source) {
             auto target_array = resolve_array_ref(ctx, *target_expr);
             if (target_array.ok() && !target_array.value().is_member) {
                 return emit_array_variable_assign(
