@@ -423,6 +423,15 @@ StmtId ProjectParser::parse_if(const SourceFile& file, std::size_t& index,
                 parse_block(file, index, end, {"如果结束"});
         }
     }
+    // IDE 源码形态：块体不允许为空。`.如果/.如果真` 的 then/else 体没有
+    // 语句时，官方 IDE 会保存一条 19B 空语句（e2t 渲染为空行）；缺少它时
+    // 反编译/回编的 `.e` 流程线会错位（用户实测 `.默认` 后无空行）。
+    if (!strict_ && then_statements.empty()) {
+        then_statements.push_back(add_empty_stmt(context_loc()));
+    }
+    if (!strict_ && had_else && else_statements.empty()) {
+        else_statements.push_back(add_empty_stmt(context_loc()));
+    }
     ParseContext header_ctx = context_at(file, header_index);
     const std::string if_invalid_message =
         std::string(kParseBlockInvalid) + ": " +
@@ -510,6 +519,12 @@ StmtId ProjectParser::parse_judge(const SourceFile& file, std::size_t& index,
         }
         ++index;
         std::vector<StmtId> body = parse_block(file, index, end, stops);
+        // `.默认` 分支体为空时必须补一条 19B 空语句：官方 IDE 保存的空默认
+        // 分支即 `53 6F <19B Empty> 54 74`；缺失时流程线会延伸到块外。
+        // 显式 `.判断 (…)` 分支不在此列（无对应证据，保持原字节）。
+        if (!strict_ && body.empty() && item.is_default != 0) {
+            body.push_back(add_empty_stmt(context_loc()));
+        }
         item.body = builder_.add_stmt_children(
             std::span<const StmtId>(body.data(), body.size()));
         cases.push_back(item);
@@ -531,6 +546,11 @@ StmtId ProjectParser::parse_judge(const SourceFile& file, std::size_t& index,
         ast::Case item;
         item.is_default = 1;
         item.offset = 0;
+        if (!strict_) {
+            const StmtId empty = add_empty_stmt(context_loc());
+            item.body = builder_.add_stmt_children(
+                std::span<const StmtId>(&empty, 1));
+        }
         cases.push_back(item);
     }
     Stmt stmt;

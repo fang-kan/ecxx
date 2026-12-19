@@ -1522,6 +1522,69 @@ int build_txt_container(CommandContext& context, std::string_view project_dir_ar
         return 3;
     }
 
+    // e59pj（易语言 5.9 GUI）载入 `.e` 时要求控制台工程的主程序集 TAG 为
+    // 0x09010000（低 24 位 0）。bind 的按空间分配默认从 0x010001 起，主
+    // 程序集得到 0x09010001；GUI 会把它当成无法载入的文件并启动空白窗口
+    // 工程（ECL 引擎不受影响，故 check/exe 仍通过）。写出前把主程序集改回
+    // 0 并同步所属方法 owner；已被其它符号占用时保持原值（不制造冲突）。
+    // 严格回环（--strict/tagmap）必须保持原字节，不做归一化。
+    if (project.meta.program_type == 1 && project.windows.empty() &&
+        !project.strict) {
+        ast::Assembly* main_assembly = nullptr;
+        std::uint32_t entry_owner = 0;
+        for (const ast::Method& method : program.methods) {
+            const std::string_view name = ast::string_at(program, method.name);
+            if (name == "_启动子程序" || name == "主程序初始化") {
+                entry_owner = method.owner;
+                break;
+            }
+        }
+        if (entry_owner != 0) {
+            for (ast::Assembly& assembly : program.assemblies) {
+                if (assembly.tag == entry_owner) {
+                    main_assembly = &assembly;
+                    break;
+                }
+            }
+        }
+        if (main_assembly == nullptr && !program.assemblies.empty() &&
+            (program.assemblies.front().tag >> 24) == 0x09u) {
+            main_assembly = &program.assemblies.front();
+        }
+        if (main_assembly != nullptr && (main_assembly->tag >> 24) == 0x09u &&
+            main_assembly->tag != 0x09010000u) {
+            bool in_use = false;
+            const auto occupied = [&in_use](std::uint32_t tag) {
+                if (tag == 0x09010000u) in_use = true;
+            };
+            for (const ast::Assembly& assembly : program.assemblies) {
+                occupied(assembly.tag);
+            }
+            for (const ast::Method& method : program.methods) {
+                occupied(method.tag);
+            }
+            for (const ast::VarDecl& var : program.vars) occupied(var.tag);
+            for (const ast::TypeDecl& type : program.types) occupied(type.tag);
+            for (const ast::DllDecl& dll : program.dlls) occupied(dll.tag);
+            for (const ast::ConstDecl& constant : program.consts) {
+                occupied(constant.tag);
+            }
+            for (const ast::Window& window : program.windows) {
+                occupied(window.asm_tag);
+                occupied(window.self_tag);
+            }
+            if (!in_use) {
+                const std::uint32_t old_tag = main_assembly->tag;
+                main_assembly->tag = 0x09010000u;
+                for (ast::Method& method : program.methods) {
+                    if (method.owner == old_tag) {
+                        method.owner = 0x09010000u;
+                    }
+                }
+            }
+        }
+    }
+
     // FromTxt 支持库常量：bind 存 0 基序号，emit_e 直接写 ref.tag 为
     // `1C <u32>`；.e 要求 (库序号+1) | ((常量序号+1)<<16)。这里预先打包。
     for (ast::Ref& ref : program.arena.refs) {
