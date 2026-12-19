@@ -1774,12 +1774,11 @@ common::Result<ProgramDataLayout> build_program_data_layout(
                         }
                     }
                 }
-                // 定长静态数组留给 codegen 报错；动态数组交由 place()
-                // 建立 .data 槽（符号与普通静态局部一致）。组件型对象
-                // 定长数组整块零初始化、无逐元素构造，同样可由 place()
-                // 放进 .data。元素型对象（含 krnln 系统元素 Variant）与
-                // 全局元素数组同路径：启动期逐元素分配/构造，退出析构
-                // （support-object-lifecycle-plan §6.3）。
+                // 定长静态数组：组件型对象整块零初始化；元素型对象（含
+                // krnln 系统元素 Variant）与用户自定义结构/类元素同全局
+                // 定长数组路径（启动期逐元素分配/构造，退出析构；ECL 实测
+                // 静态结构数组在 _EStartup 里 MMalloc 块头 + 逐元素块）。
+                // 其余不支持的元素类型仍留给 codegen 报错。
                 if (!dynamic_array) {
                     const std::uint32_t element_code =
                         decl.type & ~0x20000000u;
@@ -1796,6 +1795,20 @@ common::Result<ProgramDataLayout> build_program_data_layout(
                             element_high == 1u ||
                             (element_layout != nullptr &&
                              element_layout->support_unsupported_reason.empty());
+                    }
+                    if (!supported_element) {
+                        // 用户自定义结构 / 类元素：D25（4B 元素块指针数组），
+                        // 复用全局结构/类数组的构造/析构路径。
+                        const StructLayout* element_struct =
+                            layout.find_struct(element_code);
+                        const ClassLayout* element_class =
+                            layout.find_class(element_code);
+                        if (element_struct != nullptr) {
+                            supported_element =
+                                element_struct->support_unsupported_reason.empty();
+                        } else if (element_class != nullptr) {
+                            supported_element = true;
+                        }
                     }
                     if (!supported_element) continue;
                 }

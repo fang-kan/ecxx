@@ -2064,6 +2064,167 @@ Status test_w20c3_static_struct() {
     return status;
 }
 
+// 2026-12-19：静态定长结构数组（D25 4B 元素块指针）。ECL 实测
+// （tmp/epkcheck/staticobj/staticarr_ecl.obj）：`_EStartup` 先
+// MMalloc(4+4*dims + 4*N) 复制维头，再逐元素 MMalloc(struct_size) 清零并写
+// 指针；文本字段初始为 NULL（取文本长度=0、=“” 为真），跨调用保持；退出
+// 逐元素释放文本字段/元素块/块。下方 codegen 用例为默认快速用例，两个
+// runtime 用例为 full-only（编译并运行小控制台 exe 对照 ECL 输出）。
+Status test_w20c3_static_struct_array_codegen() {
+    const std::string directory = unique_w16a_directory();
+    if (directory.empty()) {
+        return fail("w20c3_static_array_codegen: cannot create temp directory");
+    }
+    const auto build = [&](const std::string& project) {
+        Status status = w20d_build_project(
+            project, "W20c3 静态结构数组 codegen",
+            ".子程序 数组探针, 整数型, , 静态结构数组\n"
+            ".局部变量 arr, 数据_缓, 静态, \"3\"\n"
+            "    标准输出 (, 到文本 (取数组成员数 (arr)) ＋ 字符 (10))\n"
+            "    返回 (0)\n",
+            "    数组探针 ()\n");
+        if (status.ok()) {
+            status = w20c2a_write_project_file(
+                project, "自定义类型.e.txt",
+                ".版本 2\n"
+                ".数据类型 数据_缓\n"
+                ".成员 key, 文本型\n"
+                ".成员 value, 文本型\n"
+                ".成员 saveTime, 文本型\n");
+        }
+        return status;
+    };
+    Status status;
+    {
+        const std::string project = common::path_join(directory, "ok");
+        status = build(project);
+        if (status.ok()) {
+            ast::Program program;
+            status = w16_load_txt_probe(project, program);
+            if (status.ok()) {
+                codegen::ProgramObjectOptions options;
+                auto object = codegen::generate_program_object(program, options);
+                if (!object.ok()) {
+                    status = fail("w20c3_static_array_codegen: 结构数组 codegen "
+                                  "失败: " + object.status().to_string());
+                } else if (object.value().data_size < 20) {
+                    status = fail("w20c3_static_array_codegen: .data 未放置"
+                                  "数组块 data_size=" +
+                                  std::to_string(object.value().data_size));
+                }
+            }
+        }
+    }
+    if (status.ok()) {
+        // 负例：定长静态标量数组仍按不支持报错（不得被结构数组放宽）。
+        const std::string bad = common::path_join(directory, "bad");
+        status = w20d_build_project(
+            bad, "W20c3 静态标量数组仍拒绝",
+            ".子程序 数组探针, 整数型, , 静态标量数组\n"
+            ".局部变量 arr, 整数型, 静态, \"2\"\n"
+            "    标准输出 (, 到文本 (取数组成员数 (arr)) ＋ 字符 (10))\n"
+            "    返回 (0)\n",
+            "    数组探针 ()\n");
+        if (status.ok()) {
+            ast::Program program;
+            status = w16_load_txt_probe(bad, program);
+            if (status.ok()) {
+                codegen::ProgramObjectOptions options;
+                auto object =
+                    codegen::generate_program_object(program, options);
+                if (object.ok()) {
+                    status = fail("w20c3_static_array_codegen: 定长静态整数"
+                                  "数组不应被放行");
+                } else if (object.status().to_string().find(
+                               "fixed-size static array not supported") ==
+                           std::string::npos) {
+                    status = fail("w20c3_static_array_codegen: 负例错误不符: " +
+                                  object.status().to_string());
+                }
+            }
+        }
+    }
+    remove_directory_tree(directory);
+    return status;
+}
+
+Status test_w20c3_static_struct_array_text() {
+    const std::string directory = unique_w16a_directory();
+    if (directory.empty()) {
+        return fail("w20c3_static_array_text: cannot create temp directory");
+    }
+    const std::string project = common::path_join(directory, "static_array");
+    Status status = w20d_build_project(
+        project, "W20c3 静态结构数组（文本字段）",
+        ".子程序 探针, 整数型, , 静态缓存数组\n"
+        ".局部变量 arr, 数据_缓, 静态, \"3\"\n"
+        ".局部变量 n, 整数型\n"
+        "    n ＝ 取数组成员数 (arr)\n"
+        "    .如果真 (arr [1].key ＝ “”)\n"
+        "        标准输出 (, “E”)\n"
+        "    .如果真结束\n"
+        "    标准输出 (, 到文本 (n) ＋ “:” ＋ 到文本 (取文本长度 (arr [1].key)) ＋ “:” ＋ arr [2].key ＋ 字符 (10))\n"
+        "    arr [2].key ＝ “abc”\n"
+        "    arr [2].value ＝ “v”\n"
+        "    arr [2].saveTime ＝ “t”\n"
+        "    arr [1].key ＝ “”\n"
+        "    返回 (n)\n",
+        "    探针 ()\n"
+        "    探针 ()\n");
+    if (status.ok()) {
+        status = w20c2a_write_project_file(
+            project, "自定义类型.e.txt",
+            ".版本 2\n"
+            ".数据类型 数据_缓\n"
+            ".成员 key, 文本型\n"
+            ".成员 value, 文本型\n"
+            ".成员 saveTime, 文本型\n");
+    }
+    if (status.ok()) {
+        std::string actual;
+        // ECL 实测同一形态：首调 n=3、len=0、arr[1].key=""，写后次调保持。
+        status = w20c2a_compile_run(
+            "w20c3_static_struct_array_text", project,
+            "E3:0:\r\nE3:0:abc\r\n", actual);
+    }
+    remove_directory_tree(directory);
+    return status;
+}
+
+Status test_w20c3_static_struct_array_scalar() {
+    const std::string directory = unique_w16a_directory();
+    if (directory.empty()) {
+        return fail("w20c3_static_array_scalar: cannot create temp directory");
+    }
+    const std::string project = common::path_join(directory, "static_array_i");
+    Status status = w20d_build_project(
+        project, "W20c3 静态结构数组（整数成员）",
+        ".子程序 探针, 整数型, , 静态点数组\n"
+        ".局部变量 pts, 点, 静态, \"3\"\n"
+        "    标准输出 (, 到文本 (取数组成员数 (pts)) ＋ “:” ＋ 到文本 (pts [1].x) ＋ “:” ＋ 到文本 (pts [2].x) ＋ “:” ＋ 到文本 (pts [3].y) ＋ 字符 (10))\n"
+        "    pts [2].x ＝ 7\n"
+        "    pts [3].y ＝ 9\n"
+        "    返回 (0)\n",
+        "    探针 ()\n"
+        "    探针 ()\n");
+    if (status.ok()) {
+        status = w20c2a_write_project_file(
+            project, "自定义类型.e.txt",
+            ".版本 2\n"
+            ".数据类型 点\n"
+            ".成员 x, 整数型\n"
+            ".成员 y, 整数型\n");
+    }
+    if (status.ok()) {
+        std::string actual;
+        status = w20c2a_compile_run(
+            "w20c3_static_struct_array_scalar", project,
+            "3:0:0:0\r\n3:0:7:9\r\n", actual);
+    }
+    remove_directory_tree(directory);
+    return status;
+}
+
 // ---------- W20c3b：数组参数 + 全局/程序集成员数组 ----------
 
 W20C3BStats g_w20c3b_stats;

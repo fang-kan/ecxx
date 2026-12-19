@@ -15402,6 +15402,264 @@ Status test_errprobe_override_startup_recursion() {
     return {};
 }
 
+// 2026-12-19 EPK 样本（程序类型 1000，`module_project=true`）：
+// 导入模块公开类的声明桩/私有克隆继承链由模块导入合成，ECL 不在消费者
+// 侧报 10117；消费者/模块自身源码类（不在 imported tags/类集合）的覆盖
+// 签名不一致仍必须报 ECL_10117。
+Status test_epk_imported_override_no_10117() {
+    const auto build = [](ast::Program& program, bool local,
+                          std::uint32_t& derived_method_tag) {
+        C26AstHelpers ast(program);
+        program.libraries.push_back(ast.builder.intern("krnln"));
+        const auto add_assembly = [&](const char* name, std::uint32_t tag,
+                                      std::uint32_t base) {
+            ast::Assembly assembly;
+            assembly.name = ast.builder.intern(name);
+            assembly.tag = tag;
+            assembly.base = base;
+            assembly.members = ast::Range{0, 0};
+            program.assemblies.push_back(assembly);
+        };
+        add_assembly("main", 0x09000001u, 0);
+        const std::uint32_t base_tag = local ? 0x49020002u : 0x49E00002u;
+        const std::uint32_t derived_tag = local ? 0x49020003u : 0x49138CABu;
+        add_assembly(local ? "本地基" : "模块基", base_tag, 0);
+        add_assembly(local ? "本地派" : "EDGE", derived_tag, base_tag);
+        const auto add_method = [&](const char* name, std::uint32_t tag,
+                                    std::uint32_t owner, std::uint32_t ret) {
+            ast::Method method;
+            method.name = ast.builder.intern(name);
+            method.tag = tag;
+            method.owner = owner;
+            method.ret_type = ret;
+            method.body = ast.block({ast.int_return()});
+            program.methods.push_back(method);
+        };
+        add_method("_启动子程序", 0x04000001u, 0x09000001u, bind::kTypeInt);
+        add_method("取数", local ? 0x04020002u : 0x04E00002u, base_tag,
+                   bind::kTypeInt);
+        derived_method_tag = local ? 0x04020003u : 0x04138C5Du;
+        add_method("取数", derived_method_tag, derived_tag, bind::kTypeText);
+    };
+    {
+        ast::Program program;
+        std::uint32_t derived_method_tag = 0;
+        build(program, false, derived_method_tag);
+        bind::BindOptions options;
+        options.source_name = "epk_imported_override.e";
+        options.module_project = true;
+        options.imported_method_tags = {derived_method_tag};
+        options.imported_class_tags = {0x49138CABu, 0x49E00002u};
+        auto checked = bind::check_bound_program(program, options);
+        if (!checked.ok()) {
+            return fail("epk_imported_override: " +
+                        checked.status().to_string());
+        }
+        if (checked.value().count("ECL_10117") != 0) {
+            return fail("epk_imported_override: 导入模块类误报 10117: " +
+                        c26_detail(checked.value()));
+        }
+    }
+    {
+        ast::Program program;
+        std::uint32_t derived_method_tag = 0;
+        build(program, true, derived_method_tag);
+        bind::BindOptions options;
+        options.source_name = "module_local_override.e";
+        options.module_project = true;
+        auto checked = bind::check_bound_program(program, options);
+        if (!checked.ok()) {
+            return fail("module_local_override: " +
+                        checked.status().to_string());
+        }
+        if (checked.value().count("ECL_10117") != 1) {
+            return fail("module_local_override: 本地类覆盖不一致应报 1×10117: " +
+                        c26_detail(checked.value()));
+        }
+    }
+    return {};
+}
+
+// 2026-12-19 用户口径：程序集（类）重名判重区分来源形态——
+// `.e` 输入每个声明有 TAG/记录空间、引用可确定目标，不报 10130（含本地
+// 私有类 + 模块公开同名类、两模块公开同名类、本地重名）；文本工程无 TAG
+// 无法消歧，同名必须报 ECL_10130（本地 + 模块公开克隆、本地重名）。
+Status test_e_module_assembly_duplicate_loose() {
+    const auto build = [](ast::Program& program, bool with_module_clone,
+                          bool two_local) {
+        C26AstHelpers ast(program);
+        program.libraries.push_back(ast.builder.intern("krnln"));
+        const auto add_assembly = [&](const char* name, std::uint32_t tag,
+                                      std::uint32_t attr) {
+            ast::Assembly assembly;
+            assembly.name = ast.builder.intern(name);
+            assembly.tag = tag;
+            assembly.attr = attr;
+            assembly.base = 0xFFFFFFFFu;
+            assembly.members = ast::Range{0, 0};
+            program.assemblies.push_back(assembly);
+        };
+        add_assembly("main", 0x09010000u, 0);
+        add_assembly("类_SQL条件生成", 0x490CF623u, 0);  // 本地普通/私有类
+        if (two_local) {
+            add_assembly("类_SQL条件生成", 0x490CF624u, 0);
+        }
+        if (with_module_clone) {
+            // 模块导入克隆的公开同名类（文本工程/导入克隆 TAG）。
+            add_assembly("类_SQL条件生成", 0x4913DBB6u, 0);
+        }
+        ast::Method startup;
+        startup.name = ast.builder.intern("_启动子程序");
+        startup.tag = 0x04010000u;
+        startup.owner = 0x09010000u;
+        startup.ret_type = bind::kTypeInt;
+        startup.body = ast.block({ast.int_return()});
+        program.methods.push_back(startup);
+    };
+    {
+        // `.e` 路径（程序类型 1000）：本地类 + 模块公开同名类不报 10130。
+        ast::Program program;
+        build(program, true, false);
+        bind::BindOptions options;
+        options.source_name = "epk_local_module_class.e";
+        options.module_project = true;
+        options.preserved_tags = {0x4913DBB6u};
+        auto checked = bind::check_bound_program(program, options);
+        if (!checked.ok()) {
+            return fail("e_local_module_class: " + checked.status().to_string());
+        }
+        if (checked.value().count("ECL_10130") != 0) {
+            return fail("e_local_module_class: .e 路径不应报 10130: " +
+                        c26_detail(checked.value()));
+        }
+    }
+    {
+        // `.e` 路径两个本地同名类：TAG 可确定目标，同样不报 10130。
+        ast::Program program;
+        build(program, false, true);
+        bind::BindOptions options;
+        options.source_name = "epk_local_dup_class.e";
+        options.module_project = true;
+        auto checked = bind::check_bound_program(program, options);
+        if (!checked.ok()) {
+            return fail("e_local_dup_class: " + checked.status().to_string());
+        }
+        if (checked.value().count("ECL_10130") != 0) {
+            return fail("e_local_dup_class: .e 路径不应报 10130: " +
+                        c26_detail(checked.value()));
+        }
+    }
+    {
+        // 文本工程：本地类 + 模块公开同名类无 TAG 消歧 → ECL_10130。
+        ast::Program program;
+        build(program, true, false);
+        bind::BindOptions options;  // source_name 为空 = 文本 AST
+        options.module_project = true;
+        options.preserved_tags = {0x4913DBB6u};
+        auto checked = bind::check_bound_program(program, options);
+        if (!checked.ok()) {
+            return fail("txt_local_module_class: " +
+                        checked.status().to_string());
+        }
+        if (checked.value().count("ECL_10130") != 1) {
+            return fail("txt_local_module_class: 文本工程应报 1×10130: " +
+                        c26_detail(checked.value()));
+        }
+    }
+    {
+        // 文本工程两个本地同名类 → ECL_10130。
+        ast::Program program;
+        build(program, false, true);
+        bind::BindOptions options;
+        options.module_project = true;
+        auto checked = bind::check_bound_program(program, options);
+        if (!checked.ok()) {
+            return fail("txt_local_dup_class: " +
+                        checked.status().to_string());
+        }
+        if (checked.value().count("ECL_10130") != 1) {
+            return fail("txt_local_dup_class: 文本工程应报 1×10130: " +
+                        c26_detail(checked.value()));
+        }
+    }
+    return {};
+}
+
+// 2026-12-19（补充用户口径）：`.e` 同名程序集只有在 TAG 合法且能唯一
+// 确定目标时才放行；TAG 缺失(0)/非法空间/空间基址/同组重复仍报 10130。
+// ECL 探针（tmp/epk10130）：本地类 L_X + 模块导入声明桩 L_X 时，模块桩
+// TAG 改 0 / 0x04 空间 / 0xFF / 改成本地类 TAG（或把 0x0C 记录 TAG 改 0）
+// ECL 均 `-5 错误(10130): 发现重复的程序集名称“L_X”。`；TAG 合法唯一
+//（0x09010001 + 0x49E00001）ECL rc=1 接受。
+Status test_e_module_assembly_bad_tag_reports() {
+    const auto run = [](const char* label, std::uint32_t local_tag,
+                        std::uint32_t clone_tag, std::uint32_t expect_10130) {
+        ast::Program program;
+        C26AstHelpers ast(program);
+        program.libraries.push_back(ast.builder.intern("krnln"));
+        const auto add_assembly = [&](const char* name, std::uint32_t tag) {
+            ast::Assembly assembly;
+            assembly.name = ast.builder.intern(name);
+            assembly.tag = tag;
+            assembly.base = 0xFFFFFFFFu;
+            assembly.members = ast::Range{0, 0};
+            program.assemblies.push_back(assembly);
+        };
+        add_assembly("main", 0x09010000u);
+        add_assembly("类_同名", local_tag);
+        add_assembly("类_同名", clone_tag);
+        ast::Method startup;
+        startup.name = ast.builder.intern("_启动子程序");
+        startup.tag = 0x04010000u;
+        startup.owner = 0x09010000u;
+        startup.ret_type = bind::kTypeInt;
+        startup.body = ast.block({ast.int_return()});
+        program.methods.push_back(startup);
+        bind::BindOptions options;
+        options.source_name = "bad_tag_dup.e";
+        options.module_project = true;
+        options.preserved_tags = {clone_tag};
+        auto checked = bind::check_bound_program(program, options);
+        if (!checked.ok()) {
+            return fail(std::string("e_bad_tag ") + label + ": " +
+                        checked.status().to_string());
+        }
+        const std::uint32_t got = checked.value().count("ECL_10130");
+        if (got != expect_10130) {
+            return fail(std::string("e_bad_tag ") + label + ": 10130=" +
+                        std::to_string(got) + " expected=" +
+                        std::to_string(expect_10130) + " detail=" +
+                        c26_detail(checked.value()));
+        }
+        return Status{};
+    };
+    if (auto status = run("good_distinct", 0x490CF623u, 0x4913DBB6u, 0);
+        !status.ok()) {
+        return status;
+    }
+    if (auto status = run("clone_tag_zero", 0x490CF623u, 0u, 1);
+        !status.ok()) {
+        return status;
+    }
+    if (auto status = run("local_tag_zero", 0u, 0x4913DBB6u, 1);
+        !status.ok()) {
+        return status;
+    }
+    if (auto status = run("duplicate_tag", 0x4913DBB6u, 0x4913DBB6u, 1);
+        !status.ok()) {
+        return status;
+    }
+    if (auto status = run("method_space", 0x490CF623u, 0x04134567u, 1);
+        !status.ok()) {
+        return status;
+    }
+    if (auto status = run("space_base", 0x490CF623u, 0x49000000u, 1);
+        !status.ok()) {
+        return status;
+    }
+    return {};
+}
+
 constexpr TestCase kW10DTests[] = {
     // t2e 模块裁剪：多模块平坦程序集各自保留 / 窗口成员 TAG 登记。
     {"t2e_prune_multi_flat_assemblies", TestGroup::kAst,
@@ -15803,6 +16061,14 @@ constexpr TestCase kW10DTests[] = {
      &test_errprobe_not_found_codes},
     {"errprobe_override_startup_recursion", TestGroup::kEmit,
      &test_errprobe_override_startup_recursion},
+    // 2026-12-19 EPK 样本回归：导入模块类继承不误报 10117；程序集重名
+    // `.e` 路径按 TAG 宽松、文本工程严格 10130。
+    {"epk_imported_override_no_10117", TestGroup::kEmit,
+     &test_epk_imported_override_no_10117},
+    {"e_module_assembly_duplicate_loose", TestGroup::kEmit,
+     &test_e_module_assembly_duplicate_loose},
+    {"e_module_assembly_bad_tag_reports", TestGroup::kEmit,
+     &test_e_module_assembly_bad_tag_reports},
 };
 
 void RegisterBindTests(TestRegistry& registry) {

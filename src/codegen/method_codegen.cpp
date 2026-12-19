@@ -448,10 +448,12 @@ common::Status build_layout(Context& ctx, const LocalUseScan* scan) {
             const bool static_array =
                 decl.dims != 0 || (decl.flags & 8u) != 0;
             if (static_array) {
-                // 组件型支持库对象数组（8B 元素、整块零初始化）与元素型
+                // 组件型支持库对象数组（8B 元素、整块零初始化）、元素型
                 // 数组（krnln 系统元素如 Variant 4B 指针元素，或已合成
-                // 块布局的第三方元素）可由 data_layout 在 .data 中放置
-                // 定长块；其余定长静态数组仍保持原有限制。
+                // 块布局的第三方元素）与用户自定义结构/类元素数组（D25，
+                // 由 data_layout 在 .data 放置块、启动序言逐元素构造、退出
+                // 清理）可由 data_layout 在 .data 中放置定长块；其余定长
+                // 静态数组仍保持原有限制。
                 const std::uint32_t static_element_code =
                     decl.type & ~0x20000000u;
                 const SupportObjectKind static_element_kind =
@@ -468,6 +470,17 @@ common::Status build_layout(Context& ctx, const LocalUseScan* scan) {
                         element_high == 1u ||
                         (element_layout != nullptr &&
                          element_layout->support_unsupported_reason.empty());
+                }
+                if (!supported_static_array) {
+                    const StructLayout* element_struct =
+                        ctx.data_layout.find_struct(static_element_code);
+                    if (element_struct != nullptr) {
+                        supported_static_array =
+                            element_struct->support_unsupported_reason.empty();
+                    } else if (ctx.data_layout.find_class(
+                                   static_element_code) != nullptr) {
+                        supported_static_array = true;
+                    }
                 }
                 if (!array_decl_is_dynamic(program, decl) &&
                     !supported_static_array) {

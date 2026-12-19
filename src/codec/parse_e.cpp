@@ -1752,30 +1752,32 @@ private:
     // 纯布局探测（不设置失败状态）：新/旧布局尾部的 `u32 0 + 36 01` 自洽
     // 且文本以 NUL 结尾时返回 true，并给出 length（含尾部 NUL）/text_begin。
     // 供 idx 非 0 的文本代码行分流前做安全预检，避免把未知字节误判为文本行。
-    bool probe_text_code(std::uint32_t position, std::uint32_t& length,
-                         std::uint32_t& text_begin) const {
-        const auto layout_ok = [this](std::uint32_t len,
-                                      std::uint64_t begin) {
-            const std::uint64_t end = begin + len;
-            if (end + 6 > code_.size()) return false;
-            const std::size_t text_end = static_cast<std::size_t>(end);
-            if (len == 0) {
-                // 空文本行：text_begin 直接就是固定零域 + 终止符。
-                return code_[text_end] == 0 && code_[text_end + 1] == 0 &&
-                       code_[text_end + 2] == 0 && code_[text_end + 3] == 0 &&
-                       code_[text_end + 4] == 0x36 &&
-                       code_[text_end + 5] == 0x01;
-            }
-            if (code_[text_end - 1] != 0) return false;
+    bool text_code_layout_ok(std::uint32_t len,
+                             std::uint64_t begin) const {
+        const std::uint64_t end = begin + len;
+        if (end + 6 > code_.size()) return false;
+        const std::size_t text_end = static_cast<std::size_t>(end);
+        if (len == 0) {
+            // 空文本行：text_begin 直接就是固定零域 + 终止符。
             return code_[text_end] == 0 && code_[text_end + 1] == 0 &&
                    code_[text_end + 2] == 0 && code_[text_end + 3] == 0 &&
-                   code_[text_end + 4] == 0x36 && code_[text_end + 5] == 0x01;
-        };
+                   code_[text_end + 4] == 0x36 &&
+                   code_[text_end + 5] == 0x01;
+        }
+        if (code_[text_end - 1] != 0) return false;
+        return code_[text_end] == 0 && code_[text_end + 1] == 0 &&
+               code_[text_end + 2] == 0 && code_[text_end + 3] == 0 &&
+               code_[text_end + 4] == 0x36 && code_[text_end + 5] == 0x01;
+    }
+
+    bool probe_text_code(std::uint32_t position, std::uint32_t& length,
+                         std::uint32_t& text_begin) const {
         const std::uint64_t new_pos = static_cast<std::uint64_t>(position) + 9;
         if (new_pos + 4 <= code_.size()) {
             const std::uint32_t len =
                 load_u32(code_.data() + new_pos);
-            if (layout_ok(len, static_cast<std::uint64_t>(position) + 13)) {
+            if (text_code_layout_ok(
+                    len, static_cast<std::uint64_t>(position) + 13)) {
                 length = len;
                 text_begin = position + 13;
                 return true;
@@ -1785,7 +1787,8 @@ private:
         if (old_pos + 4 <= code_.size()) {
             const std::uint32_t len =
                 load_u32(code_.data() + old_pos);
-            if (layout_ok(len, static_cast<std::uint64_t>(position) + 17)) {
+            if (text_code_layout_ok(
+                    len, static_cast<std::uint64_t>(position) + 17)) {
                 length = len;
                 text_begin = position + 17;
                 return true;
@@ -1794,8 +1797,30 @@ private:
         return false;
     }
 
+    // flags=0 的源码注释行（真实样本 `窗口_单一窗口输单界面_自研webview2.e`
+    // 方法 0x041057BA 段 5@345）：布局与 flags=0x40 新布局相同，只是 flags
+    // 字段写 0（IDE 保存的注释行）。旧 flags=0 注释布局（reserved@+9=0,
+    // note_len@+13, text@+17，尾部直接 36 01 无 4B 零域）继续走 parse_note。
+    // 仅接受非空、新布局且尾部自洽的行，避免与 19B 空语句/旧注释布局混淆。
+    bool probe_comment_text_code_new(std::uint32_t position,
+                                     std::uint32_t& length,
+                                     std::uint32_t& text_begin) const {
+        const std::uint64_t new_pos = static_cast<std::uint64_t>(position) + 9;
+        if (new_pos + 4 > code_.size()) return false;
+        const std::uint32_t len = load_u32(code_.data() + new_pos);
+        if (len == 0) return false;
+        if (!text_code_layout_ok(
+                len, static_cast<std::uint64_t>(position) + 13)) {
+            return false;
+        }
+        length = len;
+        text_begin = position + 13;
+        return true;
+    }
+
     bool parse_text_code(std::uint32_t position, StmtId& out,
-                         std::uint32_t& next) {
+                         std::uint32_t& next,
+                         bool comment_semantics = false) {
         std::uint32_t length = 0;
         std::uint32_t text_begin = 0;
         if (!probe_text_code(position, length, text_begin)) {
@@ -1814,6 +1839,9 @@ private:
         stmt.text = intern_gbk(content);
         stmt.kids = builder_.add_blob(
             code_.subspan(position, text_end + 6 - position));
+        // flags=0 新布局注释行：原始 flags 为 0，用 u16a 标记注释语义，
+        // 供 e2t 输出 `' ...`、bind/check 跳过伪装代码扫描、codegen 零发射。
+        if (comment_semantics) stmt.u16a = 0x0020;
         seg0_hit(position, 1);
         out = builder_.add_stmt(stmt);
         next = static_cast<std::uint32_t>(text_end + 6);
@@ -1835,12 +1863,22 @@ private:
         // 先做纯布局预检，自洽才按文本代码行处理，否则保持普通 6A 失败/恢复
         // 路径，避免把未知字节误判。必须在按普通 6A 读 +13 note_len 之前
         // 分流，否则短行会静默吞掉后续字节。
+        // flags=0 的新布局注释行（见 probe_comment_text_code_new）同样在
+        // 读 note 之前自洽分流为注释语义 TextCode；旧 flags=0 注释布局
+        // 保持下方 parse_note 路径（解析为 Comment）。
         if (lib == kLibEmpty && (flags == 0x0040u || flags == 0x0020u)) {
             std::uint32_t probe_length = 0;
             std::uint32_t probe_begin = 0;
             if (idx == 0 ||
                 probe_text_code(position, probe_length, probe_begin)) {
                 return parse_text_code(position, out, next);
+            }
+        } else if (lib == kLibEmpty && flags == 0) {
+            std::uint32_t probe_length = 0;
+            std::uint32_t probe_begin = 0;
+            if (probe_comment_text_code_new(position, probe_length,
+                                            probe_begin)) {
+                return parse_text_code(position, out, next, true);
             }
         }
         const Range header = add_header(position, 17);

@@ -3280,11 +3280,23 @@ void check_class_overrides(const ast::Program& program,
     std::unordered_set<std::uint32_t> imported_methods(
         options.imported_method_tags.begin(),
         options.imported_method_tags.end());
+    std::unordered_set<std::uint32_t> imported_classes(
+        options.imported_class_tags.begin(),
+        options.imported_class_tags.end());
     for (std::uint32_t i = 0; i < program.assemblies.size(); ++i) {
         const ast::Assembly& assembly = program.assemblies[i];
         if (assembly.base == 0) continue;
         const std::string name = text_of(program, assembly.name);
         if (name == kHiddenTempModuleName || is_hidden_internal_name(name)) {
+            continue;
+        }
+        // 导入模块类（含 program_type=1000 的 EPK/模块工程）：其方法签名
+        // 已由模块编译期校验；模块导入为隐式 self 调用合成的基类链
+        // （如 EDGE → 隐藏私有基类克隆）会把模块私有祖先签名重映射后
+        // 与消费者声明桩比较，ECL 不检查导入类覆盖（真实样本
+        // `窗口_单一窗口输单界面_自研webview2.e` 的 edge 模块 EDGE
+        // get_Environment）。仅检查消费者/模块自身源码类。
+        if (imported_classes.find(assembly.tag) != imported_classes.end()) {
             continue;
         }
         bool cycle = false;
@@ -3294,7 +3306,7 @@ void check_class_overrides(const ast::Program& program,
         const auto owned = methods_by_owner.find(assembly.tag);
         if (owned == methods_by_owner.end()) continue;
         for (const ast::Method* derived : owned->second) {
-            if (!options.module_project && derived->tag != 0 &&
+            if (derived->tag != 0 &&
                 imported_methods.find(derived->tag) !=
                     imported_methods.end()) {
                 continue;

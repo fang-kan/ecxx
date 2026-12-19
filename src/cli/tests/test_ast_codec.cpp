@@ -3255,6 +3255,181 @@ Status test_text_code_empty() {
     return {};
 }
 
+// 2026-12-19：flags=0 的新布局源码注释行（真实样本
+// `窗口_单一窗口输单界面_自研webview2.e` 方法 0x041057BA 段 5@345）：
+// `6A idx lib=FFFF flags=0 len@+9 text@+13 u32 0 36 01`。flags=0 但布局
+// 与 flags=0x40 新布局一致，必须自洽探测为注释语义 TextCode（e2t 输出
+// `' ...`、codegen/check 跳过、原始字节 emit-e 回环）。
+Status test_text_code_comment_flags0_new() {
+    const std::string source_text = "调试输出 (data, encodeStr)";
+    auto gbk = common::utf8_to_gbk(source_text);
+    if (!gbk.ok()) return fail("text_code_comment_flags0_new: utf8_to_gbk 失败");
+    const std::string payload = gbk.take();
+    std::vector<std::uint8_t> bytes;
+    const auto put32 = [&bytes](std::uint32_t value) {
+        for (int i = 0; i < 4; ++i) {
+            bytes.push_back(static_cast<std::uint8_t>((value >> (8 * i)) & 0xFF));
+        }
+    };
+    const auto put16 = [&bytes](std::uint16_t value) {
+        for (int i = 0; i < 2; ++i) {
+            bytes.push_back(static_cast<std::uint8_t>((value >> (8 * i)) & 0xFF));
+        }
+    };
+    bytes.push_back(0x6A);
+    put32(0);
+    put16(0xFFFF);
+    put16(0x0000);
+    put32(static_cast<std::uint32_t>(payload.size() + 1));
+    for (const char ch : payload) bytes.push_back(static_cast<std::uint8_t>(ch));
+    bytes.push_back(0);
+    put32(0);
+    bytes.push_back(0x36);
+    bytes.push_back(0x01);
+    const std::size_t line_size = bytes.size();
+    const std::vector<std::uint8_t> tail = {
+        0x6A, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x01};
+    bytes.insert(bytes.end(), tail.begin(), tail.end());
+
+    model::ProgramSegment model;
+    model::SupportLib library;
+    library.short_name = "krnln";
+    model.support_libs.push_back(library);
+    model::Assembly assembly;
+    assembly.tag = 0x091057B8u;
+    assembly.name = "程序集_内部加密";
+    model.assemblies.push_back(assembly);
+    model::Method source;
+    source.tag = 0x041057BAu;
+    source.owner = assembly.tag;
+    source.name = "核注清单_内部_加密数据";
+    source.sections.data[5] = bytes;
+    model.methods.push_back(source);
+
+    auto parsed = codec::parse_e(model, nullptr);
+    if (!parsed.ok()) return parsed.status();
+    const ast::Program& program = parsed.value();
+    if (!program.diagnostics.empty()) {
+        return fail("text_code_comment_flags0_new: 产生了诊断 @" +
+                    std::to_string(program.diagnostics[0].offset) + ": " +
+                    program.diagnostics[0].message);
+    }
+    const ast::Stmt* body =
+        ast::stmt_at(program, program.methods[0].body);
+    if (body == nullptr || body->kids.count != 2) {
+        return fail("text_code_comment_flags0_new: 方法体语句数不是 2");
+    }
+    const auto child = [&](std::uint32_t i) {
+        return ast::stmt_at(program,
+                            program.arena.stmt_children[body->kids.begin + i]);
+    };
+    const ast::Stmt* text = child(0);
+    const ast::Stmt* ret = child(1);
+    if (text == nullptr || text->kind != ast::StmtKind::TextCode) {
+        return fail("text_code_comment_flags0_new: 首条未识别为 TextCode");
+    }
+    if (text->offset != 0 || text->kids.count != line_size) {
+        return fail("text_code_comment_flags0_new: blob 区间不符");
+    }
+    if (ast::text_code_flags(program, *text) != 0x0020u) {
+        return fail("text_code_comment_flags0_new: 未按注释语义（0x20）");
+    }
+    if (ast::string_at(program, text->text) != source_text) {
+        return fail("text_code_comment_flags0_new: 文本不符");
+    }
+    if (ret == nullptr || ret->kind != ast::StmtKind::Return ||
+        ret->offset != static_cast<std::uint32_t>(line_size)) {
+        return fail("text_code_comment_flags0_new: 返回语句偏移不符");
+    }
+    auto emitted = codec::emit_method_code(program, program.methods[0]);
+    if (!emitted.ok()) return emitted.status();
+    if (emitted.value().seg5 != bytes) {
+        return fail("text_code_comment_flags0_new: parse_e → emit_e 未逐字节回环");
+    }
+    return {};
+}
+
+// 2026-12-19：旧 flags=0 注释布局（reserved@+9=0, note_len@+13, text@+17，
+// 尾部直接 36 01；edge.e 的 C++ 头文件注释）保持原 parse_note 路径
+// （Comment），不得被新布局探测误判，并逐字节回环。
+Status test_text_code_comment_flags0_legacy_kept() {
+    const std::string note_text = "legacy comment";
+    auto gbk = common::utf8_to_gbk(note_text);
+    if (!gbk.ok()) {
+        return fail("text_code_comment_flags0_legacy: utf8_to_gbk 失败");
+    }
+    const std::string payload = gbk.take();
+    std::vector<std::uint8_t> bytes;
+    const auto put32 = [&bytes](std::uint32_t value) {
+        for (int i = 0; i < 4; ++i) {
+            bytes.push_back(static_cast<std::uint8_t>((value >> (8 * i)) & 0xFF));
+        }
+    };
+    const auto put16 = [&bytes](std::uint16_t value) {
+        for (int i = 0; i < 2; ++i) {
+            bytes.push_back(static_cast<std::uint8_t>((value >> (8 * i)) & 0xFF));
+        }
+    };
+    bytes.push_back(0x6A);
+    put32(0);
+    put16(0xFFFF);
+    put16(0x0000);
+    put32(0);  // reserved
+    put32(static_cast<std::uint32_t>(payload.size() + 1));
+    for (const char ch : payload) bytes.push_back(static_cast<std::uint8_t>(ch));
+    bytes.push_back(0);
+    bytes.push_back(0x36);
+    bytes.push_back(0x01);
+    const std::vector<std::uint8_t> tail = {
+        0x6A, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x01};
+    bytes.insert(bytes.end(), tail.begin(), tail.end());
+
+    model::ProgramSegment model;
+    model::SupportLib library;
+    library.short_name = "krnln";
+    model.support_libs.push_back(library);
+    model::Assembly assembly;
+    assembly.tag = 0x09010001u;
+    assembly.name = "程序集1";
+    model.assemblies.push_back(assembly);
+    model::Method source;
+    source.tag = 0x04010001u;
+    source.owner = assembly.tag;
+    source.name = "旧注释";
+    source.sections.data[5] = bytes;
+    model.methods.push_back(source);
+
+    auto parsed = codec::parse_e(model, nullptr);
+    if (!parsed.ok()) return parsed.status();
+    const ast::Program& program = parsed.value();
+    if (!program.diagnostics.empty()) {
+        return fail("text_code_comment_flags0_legacy: 产生了诊断 @" +
+                    std::to_string(program.diagnostics[0].offset) + ": " +
+                    program.diagnostics[0].message);
+    }
+    const ast::Stmt* body =
+        ast::stmt_at(program, program.methods[0].body);
+    if (body == nullptr || body->kids.count != 2) {
+        return fail("text_code_comment_flags0_legacy: 方法体语句数不是 2");
+    }
+    const ast::Stmt* note = ast::stmt_at(
+        program, program.arena.stmt_children[body->kids.begin]);
+    if (note == nullptr || note->kind != ast::StmtKind::Comment) {
+        return fail("text_code_comment_flags0_legacy: 首条不再是旧注释 Comment");
+    }
+    if (ast::string_at(program, note->text) != note_text) {
+        return fail("text_code_comment_flags0_legacy: 注释文本不符");
+    }
+    auto emitted = codec::emit_method_code(program, program.methods[0]);
+    if (!emitted.ok()) return emitted.status();
+    if (emitted.value().seg5 != bytes) {
+        return fail("text_code_comment_flags0_legacy: parse_e → emit_e 未逐字节回环");
+    }
+    return {};
+}
+
 // B98-R7 B：模块方法 0x042271BB 段 5@3037 的赋值，左值
 // `局部数组X[自由函数(a,b)]`。段 2 只登记 21 位置、段 3 未登记成员写法，
 // 且基为数组变量 → 必须解析为 Index(IndexKind::Call)，而非 ChainMember 调用。
@@ -4338,6 +4513,12 @@ constexpr TestCase kW12Tests[] = {
     {"text_code_nonzero_idx", TestGroup::kEmit, &test_text_code_nonzero_idx},
     // 2026-12-17：len==0 的空文本代码行（真实样本 0x04C6D524）→ TextCode。
     {"text_code_empty", TestGroup::kEmit, &test_text_code_empty},
+    // 2026-12-19：flags=0 的新布局注释行 → 注释语义 TextCode；旧布局保持
+    // Comment。真实样本 0x041057BA 段 5@345。
+    {"text_code_comment_flags0_new", TestGroup::kEmit,
+     &test_text_code_comment_flags0_new},
+    {"text_code_comment_flags0_legacy_kept", TestGroup::kEmit,
+     &test_text_code_comment_flags0_legacy_kept},
     {"b98_index_call_lvalue", TestGroup::kEmit,
      &test_b98_index_call_lvalue},
     // B136：无维数“数组”参数 + `3A 21` 链基必须解析为 Index(Call)；

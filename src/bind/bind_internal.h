@@ -1174,46 +1174,100 @@ private:
             global_names, [](std::uint32_t tag) { return tag; },
             [](std::uint32_t) { return 0u; }, kEclDuplicateGlobal,
             "错误(10134): 发现重复的全局变量名称", false, 0u);
+        // B123：程序集重复名称对齐 ECL 10130
+        // `错误(10130): 发现重复的程序集名称“X”。`。
+        // 用户口径（2026-12-19）：判定必须区分来源形态——
+        //   - `.e` 输入（`!text_ast`）：声明有明确 TAG/记录空间时可确定
+        //     目标，同名放行（如本地类 + 模块导入同名公开类、两模块公开
+        //     同名类；真实 EPK 工程本地 `类_SQL条件生成` + 模块同名公开
+        //     类 ECL 接受）；但 TAG 缺失（0）、非法空间、越界/空间基址、
+        //     同组 TAG 冲突（重复），或模块 0x0B 公开动作 TAG 无法定位到
+        //     声明时仍报 ECL 10130（ECL 实测：模块导入声明桩 TAG 改 0/
+        //     改 0x04 空间/改成本地类 TAG/0xFF → -5/10130）。
+        //   - 文本工程（txt / t2e 文本声明，`text_ast`）：没有 TAG 无法
+        //     消歧，同名必须报错（ECL 10130）：两模块公开同名类、本地类 +
+        //     模块公开同名类、本地重复类程序集；按“声明条目数（本地 +
+        //     声明桩/克隆）≥2”计数。
+        const auto valid_assembly_tag = [](std::uint32_t tag) {
+            if (tag == 0 || (tag & 0x00FFFFFFu) == 0) return false;
+            const std::uint32_t space = tag >> 24;
+            return space == 0x09u || space == 0x19u || space == 0x49u;
+        };
         std::unordered_map<std::string, std::vector<std::uint32_t>> assemblies;
+        std::unordered_set<std::uint32_t> all_assembly_tags;
+        all_assembly_tags.reserve(p.assemblies.size() * 2 + 1);
         for (std::uint32_t i = 0; i < p.assemblies.size(); ++i) {
             const std::string name = text_of(p, p.assemblies[i].name);
-            // C23-2：`__HIDDEN_TEMP_MOD__` 是模块导入合成的内部容器，多个
-            // 模块会各有一份同名平坦程序集；不计入用户程序集命名空间。
+            // C23-2：`__HIDDEN_TEMP_MOD__` 是模块导入合成的内部容器，
+            // 多个模块会各有一份同名平坦程序集；不计入用户程序集命名空间，
+            // 但 public_actions 可引用其 TAG（0x09 平坦公开程序集）。
+            all_assembly_tags.insert(p.assemblies[i].tag);
             if (name == kHiddenTempModuleName) continue;
             assemblies[name].push_back(p.assemblies[i].tag);
         }
-        // B123：程序集重复名称对齐 ECL 10130
-        // `错误(10130): 发现重复的程序集名称“X”。`。判重口径与 DLL/类型
-        // 不同：**声明条目数**（本地 + 声明桩）≥2 即报，不适用“本地 1 +
-        // 导入 1 合并放行”。ECL 实测（tmp/b123/repro）：
-        //   - 两模块公开同名类（默认 t2e 声明桩，cons.e）→ -5/10130；
-        //   - 本地类 + 模块公开同名类（cons_local.e）→ -5/10130（不合并）；
-        //   - `t2e --module-decls` 裸模块记录（cons_md.e）→ rc=1 接受
-        //     （只有导入克隆、无声明桩）。
-        // 导入克隆在 `.e` 形态不计入；文本工程的克隆等价默认 t2e 声明桩，
-        // 计入（与 10129/10131/10134 的 report_import_aware 同口径）。
-        for (const auto& [name, entries] : assemblies) {
-            if (name.empty() || entries.size() < 2) continue;
-            std::size_t local_count = 0;
-            std::size_t declaration_import_count = 0;
-            for (const std::uint32_t tag : entries) {
-                const bool clone =
-                    tag != 0 && imported_tags.find(tag) != imported_tags.end();
-                const bool record_stub =
-                    tag != 0 && !clone && tag_in_module_record_space(tag);
-                if (!clone && !record_stub) {
-                    ++local_count;
-                    continue;
+        if (text_ast) {
+            for (const auto& [name, entries] : assemblies) {
+                if (name.empty() || entries.size() < 2) continue;
+                std::size_t local_count = 0;
+                std::size_t declaration_import_count = 0;
+                for (const std::uint32_t tag : entries) {
+                    const bool clone =
+                        tag != 0 &&
+                        imported_tags.find(tag) != imported_tags.end();
+                    const bool record_stub =
+                        tag != 0 && !clone && tag_in_module_record_space(tag);
+                    if (!clone && !record_stub) {
+                        ++local_count;
+                        continue;
+                    }
+                    if (record_stub || clone) {
+                        ++declaration_import_count;
+                    }
                 }
-                if (record_stub || (clone && text_ast)) {
-                    ++declaration_import_count;
+                if (local_count + declaration_import_count < 2) continue;
+                add_decl_duplicate(diagnostics, options, name, "程序集", 0, 0,
+                                   kEclDuplicateAssembly,
+                                   "错误(10130): 发现重复的程序集名称“" + name +
+                                       "”。");
+            }
+        } else {
+            // `.e`：模块 0x0B 公开动作 TAG 必须合法且能在程序集表定位；
+            // 全部真实样本满足（target 133/133、三大项目 176/169/96）。
+            bool malformed_module_actions = false;
+            const model::ModuleInfo* module_info =
+                model::active_module_info();
+            if (module_info != nullptr && module_info->has_public_actions) {
+                for (const model::PublicAction& action :
+                     module_info->public_actions) {
+                    if (!valid_assembly_tag(action.tag) ||
+                        (action.action == 0) ||
+                        all_assembly_tags.find(action.tag) ==
+                            all_assembly_tags.end()) {
+                        malformed_module_actions = true;
+                        break;
+                    }
                 }
             }
-            if (local_count + declaration_import_count < 2) continue;
-            add_decl_duplicate(diagnostics, options, name, "程序集", 0, 0,
-                               kEclDuplicateAssembly,
-                               "错误(10130): 发现重复的程序集名称“" + name +
-                                   "”。");
+            for (const auto& [name, entries] : assemblies) {
+                if (name.empty() || entries.size() < 2) continue;
+                bool bad_tags = false;
+                std::unordered_set<std::uint32_t> unique_tags;
+                unique_tags.reserve(entries.size() * 2 + 1);
+                for (const std::uint32_t tag : entries) {
+                    if (!valid_assembly_tag(tag)) {
+                        bad_tags = true;
+                        continue;
+                    }
+                    // 同名条目 TAG 重复/跨表冲突：无法唯一确定目标。
+                    if (!unique_tags.insert(tag).second) bad_tags = true;
+                }
+                if (!bad_tags && malformed_module_actions) bad_tags = true;
+                if (!bad_tags) continue;
+                add_decl_duplicate(diagnostics, options, name, "程序集", 0, 0,
+                                   kEclDuplicateAssembly,
+                                   "错误(10130): 发现重复的程序集名称“" + name +
+                                       "”。");
+            }
         }
         std::unordered_map<std::string, std::vector<std::uint32_t>> global_methods;
         for (const ast::Method& method : p.methods) {

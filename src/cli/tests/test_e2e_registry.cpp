@@ -407,6 +407,9 @@ Status test_w20c3a_static_local();
 Status test_w20c3a_ref_swap();
 Status test_w20c3a_ref_more();
 Status test_w20c3_static_struct();
+Status test_w20c3_static_struct_array_codegen();
+Status test_w20c3_static_struct_array_text();
+Status test_w20c3_static_struct_array_scalar();
 Status test_w39_class_static_local();
 Status test_w20c3b_array_readonly();
 Status test_w20c3b_array_mutate();
@@ -4029,6 +4032,13 @@ constexpr TestCase kW20C3ATests[] = {
     {"ref_more", TestGroup::kCodegen, &test_w20c3a_ref_more, true},
     {"w20c3_static_struct", TestGroup::kCodegen,
      &test_w20c3_static_struct, true},
+    // 2026-12-19：静态定长结构数组（D25）默认 codegen + full-only runtime。
+    {"static_struct_array_codegen", TestGroup::kCodegen,
+     &test_w20c3_static_struct_array_codegen},
+    {"static_struct_array_text", TestGroup::kCodegen,
+     &test_w20c3_static_struct_array_text, true},
+    {"w20c3_static_struct_array_scalar", TestGroup::kCodegen,
+     &test_w20c3_static_struct_array_scalar, true},
     {"w39_class_static_local", TestGroup::kCodegen,
      &test_w39_class_static_local, true},
 };
