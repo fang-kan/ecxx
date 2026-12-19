@@ -748,6 +748,24 @@ private:
         add_error(std::move(diagnostic));
     }
 
+    // 2026-12-19（错误代码对拍）：ECL 名称连接错误码/文案对齐（普通 binder
+    // 路径，与 TextCode 展开路径同口径）：
+    //   30 变量 / 34 对象成员 / 36 对象成员命令 /
+    //   37 命令、子程序、DLL 命令调用 / 55 常量。
+    // 未找到原因保留在 diagnostic.reason，供 JSON/调试查看，不进主文案。
+    void add_not_found_object(const ast::Ref& ref, std::uint32_t method_index,
+                              std::uint32_t offset, int number,
+                              const char* object_label, std::string reason) {
+        const std::string code = "ECL_" + std::to_string(number);
+        const std::string number_text = std::to_string(number);
+        BindDiagnostic diagnostic =
+            make_diagnostic(code.c_str(), ref, method_index, offset);
+        diagnostic.reason = std::move(reason);
+        diagnostic.message = "错误(" + number_text + "): 找不到指定的" +
+                             object_label + "名称“" + diagnostic.name + "”。";
+        add_error(std::move(diagnostic));
+    }
+
     void bind_ref(ast::Ref& ref, std::uint32_t method_index,
                   std::uint32_t offset, ast::RefKind kind,
                   std::uint16_t lib, std::uint32_t tag) {
@@ -1163,7 +1181,8 @@ private:
                           std::uint32_t offset) {
         const std::string name = ref_name(ref);
         if (name.empty()) {
-            add_not_found(ref, method_index, offset, "变量名为空");
+            add_not_found_object(ref, method_index, offset, 30, "变量",
+                                 "变量名为空");
             return;
         }
         const auto collect = [&](const auto* scope, const char* kind,
@@ -1233,8 +1252,8 @@ private:
         if (apply(collect(&symbols_.global_names, "全局变量", "全局", false))) {
             return;
         }
-        add_not_found(ref, method_index, offset,
-                      "局部/参数/程序集成员/全局均无同名变量");
+        add_not_found_object(ref, method_index, offset, 30, "变量",
+                             "局部/参数/程序集成员/全局均无同名变量");
     }
 
     // ---------- 调用 ----------
@@ -1345,7 +1364,8 @@ private:
         }
         const std::string name = ref_name(ref);
         if (name.empty()) {
-            add_not_found(ref, method_index, offset, "调用名为空");
+            add_not_found_object(ref, method_index, offset, 37,
+                                 "命令／子程序／Dll命令调用", "调用名为空");
             return;
         }
         // C41-1b：e2t 的 `短名:<十进制命令序号>` 回退（如 `krnln:90`）。
@@ -1359,13 +1379,17 @@ private:
                     const LibCommand* command =
                         symbols_.command(lib, numeric.index);
                     if (command == nullptr) {
-                        add_not_found(ref, method_index, offset,
-                                      "支持库命令表缺失或序号越界: " + name);
+                        add_not_found_object(
+                            ref, method_index, offset, 37,
+                            "命令／子程序／Dll命令调用",
+                            "支持库命令表缺失或序号越界: " + name);
                         return;
                     }
                     if (command->member) {
-                        add_not_found(ref, method_index, offset,
-                                      "成员命令需要显式接收者: " + name);
+                        add_not_found_object(
+                            ref, method_index, offset, 37,
+                            "命令／子程序／Dll命令调用",
+                            "成员命令需要显式接收者: " + name);
                         return;
                     }
                     bind_ref(ref, method_index, offset,
@@ -1791,11 +1815,13 @@ private:
         if (apply_candidates(std::move(candidates))) return;
 
         if (is_hidden_module_symbol(name)) {
-            add_not_found(ref, method_index, offset,
-                          "模块私有方法「" + name + "」不可见");
+            add_not_found_object(ref, method_index, offset, 37,
+                                 "命令／子程序／Dll命令调用",
+                                 "模块私有方法「" + name + "」不可见");
         } else {
-            add_not_found(ref, method_index, offset,
-                          "子程序/支持库命令/DLL 命令均无同名目标");
+            add_not_found_object(ref, method_index, offset, 37,
+                                 "命令／子程序／Dll命令调用",
+                                 "子程序/支持库命令/DLL 命令均无同名目标");
         }
     }
 
@@ -2507,8 +2533,9 @@ private:
             add_error(std::move(diagnostic));
             return;
         }
-        add_not_found(ref, method_index, offset,
-                      type_description(type.code) + " 中没有成员命令 " + name);
+        add_not_found_object(ref, method_index, offset, 36, "对象成员命令",
+                             type_description(type.code) + " 中没有成员命令 " +
+                                 name);
     }
 
     // 文本解析按名字预绑定的库命令（`x.到文本()`）：若接收者声明类型
@@ -2682,8 +2709,9 @@ private:
             collect_library_properties(type.code, name, candidates);
         }
         if (candidates.empty()) {
-            add_not_found(ref, method_index, offset,
-                          type_description(type.code) + " 中找不到成员 " + name);
+            add_not_found_object(ref, method_index, offset, 34, "对象成员",
+                                 type_description(type.code) + " 中找不到成员 " +
+                                     name);
             return;
         }
         if (candidates.size() > 1) {
@@ -2722,7 +2750,8 @@ private:
                           std::uint32_t offset) {
         const std::string name = ref_name(ref);
         if (name.empty()) {
-            add_not_found(ref, method_index, offset, "常量名为空");
+            add_not_found_object(ref, method_index, offset, 55, "常量",
+                                 "常量名为空");
             return;
         }
         // C41-1b：e2t 对无名支持库常量的回退文本 `#常量<packed>`。
@@ -2735,8 +2764,8 @@ private:
                 const std::uint32_t lib_bits = packed & 0xFFFFu;
                 const std::uint32_t index_bits = (packed >> 16) & 0xFFFFu;
                 if (lib_bits == 0 || index_bits == 0) {
-                    add_not_found(ref, method_index, offset,
-                                  "支持库常量序号无效: " + name);
+                    add_not_found_object(ref, method_index, offset, 55, "常量",
+                                         "支持库常量序号无效: " + name);
                     return;
                 }
                 const std::uint32_t lib = lib_bits - 1;
@@ -2749,8 +2778,9 @@ private:
                              static_cast<std::uint16_t>(lib), index);
                     return;
                 }
-                add_not_found(ref, method_index, offset,
-                              "支持库常量表缺失或序号越界: " + name);
+                add_not_found_object(
+                    ref, method_index, offset, 55, "常量",
+                    "支持库常量表缺失或序号越界: " + name);
                 return;
             }
         }
@@ -2875,12 +2905,20 @@ private:
         append_lib_constants(symbols_.lib_const_eg_names.equal_range(name));
         if (apply_candidates(std::move(candidates))) return;
 
+        // B128/H：`#表格常量.不存在的元素`（库类型元素名，含点号）在 ECL
+        // 名称连接阶段按命令/子程序调用名未找到报 37，普通 `#不存在` 常量
+        // 报 55（2026-12-19 对拍实测）。
+        const bool element_form = name.find('.') != std::string::npos;
         if (is_hidden_module_symbol(name)) {
-            add_not_found(ref, method_index, offset,
-                          "模块私有常量「" + name + "」不可见");
+            add_not_found_object(ref, method_index, offset, 55, "常量",
+                                 "模块私有常量「" + name + "」不可见");
+        } else if (element_form) {
+            add_not_found_object(ref, method_index, offset, 37,
+                                 "命令／子程序／Dll命令调用",
+                                 "本工程常量与支持库常量均无同名目标");
         } else {
-            add_not_found(ref, method_index, offset,
-                          "本工程常量与支持库常量均无同名目标");
+            add_not_found_object(ref, method_index, offset, 55, "常量",
+                                 "本工程常量与支持库常量均无同名目标");
         }
     }
 
@@ -2921,7 +2959,9 @@ private:
         std::vector<Candidate> candidates;
         append_dll_candidates(name, candidates);
         if (candidates.empty()) {
-            add_not_found(ref, method_index, offset, "DLL 命令表中无同名目标");
+            add_not_found_object(ref, method_index, offset, 37,
+                                 "命令／子程序／Dll命令调用",
+                                 "DLL 命令表中无同名目标");
             return;
         }
         if (candidates.size() > 1) {

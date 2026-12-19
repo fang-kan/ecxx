@@ -1956,7 +1956,38 @@ private:
         // 两侧都是变量（或都是字面量）时仍按左→右。
         const bool left_scalar_literal = is_scalar_literal_expr(left_id);
         const bool right_scalar_literal = is_scalar_literal_expr(right_id);
+        // `#常量` 展开为 LitKind::Const/LibConst，ECL 同样视为字面量参与
+        // 10075（`#c ＝ “x”` 实测 10075）；用于判断两侧是否均为字面量。
+        const auto literal_like = [&](ast::ExprId id, bool scalar) {
+            if (scalar) return true;
+            const ast::Expr* e = id != 0 ? ast::expr_at(program_, id)
+                                         : nullptr;
+            if (e == nullptr) return false;
+            if (e->kind == ast::ExprKind::Literal) {
+                const auto kind = static_cast<ast::LitKind>(e->lit_kind);
+                return kind == ast::LitKind::Const ||
+                       kind == ast::LitKind::LibConst;
+            }
+            if (e->kind == ast::ExprKind::RefExpr) {
+                const ast::Ref* ref = ast::ref_at(program_, e->ref);
+                return ref != nullptr &&
+                       (ref->kind == ast::RefKind::Constant ||
+                        ref->kind == ast::RefKind::LibConst);
+            }
+            return false;
+        };
         const auto report_compare_mismatch = [&](const ast::SourceLoc& loc) {
+            // 2026-12-19 对拍实测：两侧都是标量字面量（含 #常量）且类型
+            // 不匹配时 ECL 报 `错误(10075): 被比较数据的数据类型不匹配。`
+            // （`1 ＝ “x”`、`真 ＝ 1`、`#c ＝ “x”`）；一侧字面量/两侧变量
+            // 仍报 10044 左→右。
+            if (literal_like(left_id, left_scalar_literal) &&
+                literal_like(right_id, right_scalar_literal)) {
+                add_diagnostic("ECL_10075",
+                               "错误(10075): 被比较数据的数据类型不匹配。",
+                               loc);
+                return;
+            }
             if (left_scalar_literal && !right_scalar_literal) {
                 report_type_mismatch(loc, display(right), display(left));
             } else {
@@ -2700,6 +2731,16 @@ private:
                 fallback);
             return true;
         }
+        if (range.count > 1) {
+            // 2026-12-19 对拍实测：`.如果 (真, 假)` / `.如果真 (…)` /
+            // `.判断开始 (1, 2)` ECL 报 10045 参数过多（不再逐参报 10044）。
+            add_diagnostic(
+                "ECL_10045",
+                std::string("错误(10045): 调用库命令“") + block +
+                    "”时传递了过多的参数。",
+                fallback);
+            return true;
+        }
         for (std::uint32_t i = 0; i < range.count; ++i) {
             const ast::ExprId id = expr_child_id(range, i);
             if (is_omitted_arg(id)) {
@@ -2728,6 +2769,12 @@ private:
             add_diagnostic(
                 "ECL_10048",
                 "“判断”库命令的参数“条件”不能接受空数据。", fallback);
+            return true;
+        }
+        if (cond.count > 1) {
+            add_diagnostic(
+                "ECL_10045",
+                "错误(10045): 调用库命令“判断”时传递了过多的参数。", fallback);
             return true;
         }
         for (std::uint32_t i = 0; i < cond.count; ++i) {
@@ -2865,20 +2912,115 @@ private:
         check_numeric_context(id, fallback);
     }
 
+    // ---- 2026-12-19（错误代码对拍）：ECL 10064 死循环代码 ----
+    // ECL 对“条件可静态证明恒真且循环体不存在可达出口”的循环报
+    // `错误(10064): 发现死循环代码。`：
+    //   - `判断循环首 (真)` / `判断循环首 (1 ＝ 1)` / `循环判断尾 (真)`；
+    //   - 循环体含 `跳出循环`/`返回` 则放行；但常量假分支内的 `跳出循环`
+    //     （`.如果 (假) 跳出循环`）被折叠掉、仍报 10064；
+    //   - 变量条件的条件分支视为可能出口（ECL 实测）。不可达方法不报。
+    int eval_bool_const(ast::ExprId id, int depth) const {
+        if (id == 0 || depth > 32) return -1;
+        const int folded = ast::constant_bool_expr(
+            program_, id, [](ast::RefId) { return -1; }, 0);
+        if (folded >= 0) return folded;
+        const ast::Expr* expr = ast::expr_at(program_, id);
+        if (expr == nullptr) return -1;
+        if (expr->kind == ast::ExprKind::Literal) {
+            const ast::LitKind kind =
+                static_cast<ast::LitKind>(expr->lit_kind);
+            if (kind == ast::LitKind::Const) {
+                const ast::Ref* ref = ast::ref_at(program_, expr->ref);
+                if (ref != nullptr) {
+                    const auto found = const_decl_by_tag_.find(ref->tag);
+                    if (found != const_decl_by_tag_.end() &&
+                        found->second != nullptr &&
+                        found->second->kind == ast::LitKind::Bool) {
+                        return found->second->value != 0 ? 1 : 0;
+                    }
+                }
+            }
+            return -1;
+        }
+        if ((expr->kind != ast::ExprKind::Binary &&
+             expr->kind != ast::ExprKind::CallExpr) ||
+            expr->kids.count != 2 ||
+            expr->kids.begin + 2 > program_.arena.expr_children.size()) {
+            return -1;
+        }
+        const std::uint16_t op = op_of(program_, *expr);
+        if (op < kOpEq || op > kOpGe) return -1;
+        const auto resolve = [this](std::uint32_t tag) -> const ast::ConstDecl* {
+            const auto found = const_decl_by_tag_.find(tag);
+            return found == const_decl_by_tag_.end() ? nullptr
+                                                     : found->second;
+        };
+        const ast::ExprId left_id =
+            program_.arena.expr_children[expr->kids.begin];
+        const ast::ExprId right_id =
+            program_.arena.expr_children[expr->kids.begin + 1];
+        const auto left = ast::fold_const_number(program_, left_id, resolve);
+        const auto right = ast::fold_const_number(program_, right_id, resolve);
+        if (!left.has_value() || !right.has_value()) return -1;
+        bool result = false;
+        switch (op) {
+            case kOpEq: result = *left == *right; break;
+            case kOpNe: result = *left != *right; break;
+            case kOpLt: result = *left < *right; break;
+            case kOpGt: result = *left > *right; break;
+            case kOpLe: result = *left <= *right; break;
+            case kOpGe: result = *left >= *right; break;
+            default: return -1;
+        }
+        return result ? 1 : 0;
+    }
+
+    int eval_bool_range(const ast::Range& range) const {
+        if (range.count != 1) return -1;
+        return eval_bool_const(expr_child_id(range, 0), 0);
+    }
+
+    bool check_and_report_dead_loop(const ast::Stmt& stmt,
+                                    const ast::Range& condition) {
+        if (eval_bool_range(condition) != 1) return false;
+        if (stmt_range_may_exit_loop(stmt.kids2, 0)) return false;
+        add_diagnostic("ECL_10064", "错误(10064): 发现死循环代码。",
+                       stmt.loc);
+        return true;
+    }
+
     void check_loop(const ast::Stmt& stmt) {
         const std::uint16_t head = stmt.u16a;
         if (head == 3) {  // 判断循环首：条件在头参数
             check_condition_args(stmt.kids, stmt.loc, "判断循环首");
+            check_and_report_dead_loop(stmt, stmt.kids);
+            return;
         } else if (head == 5) {  // 循环判断首：条件在 `.循环判断尾` 尾参数
             // kind5 头不是条件（空头 ECL 放行）；只有尾参数须逻辑型。
             check_condition_args(stmt.kids3, stmt.loc, "循环判断尾");
+            check_and_report_dead_loop(stmt, stmt.kids3);
+            return;
         } else if (head == 7) {  // 计次循环首 (次数, 已循环次数记录变量)
+            if (stmt.kids.count > 2) {
+                add_diagnostic(
+                    "ECL_10045",
+                    "错误(10045): 调用库命令“计次循环首”时传递了过多的参数。",
+                    stmt.loc);
+                return;
+            }
             // 先按参数顺序：循环次数（10048/10044）→ 循环变量（10049/10052）。
             check_loop_head_arg(expr_child_id(stmt.kids, 0), "计次循环首",
                                 "循环次数", stmt.loc);
             check_loop_variable(expr_child_id(stmt.kids, 1), "计次循环首",
                                 "已循环次数记录变量", stmt.loc);
         } else if (head == 9) {  // 变量循环首 (首, 尾, 步, 循环变量)
+            if (stmt.kids.count > 4) {
+                add_diagnostic(
+                    "ECL_10045",
+                    "错误(10045): 调用库命令“变量循环首”时传递了过多的参数。",
+                    stmt.loc);
+                return;
+            }
             static const char* const kHeadParams[3] = {"变量起始值",
                                                        "变量目标值",
                                                        "变量递增值"};
@@ -2905,6 +3047,110 @@ private:
             }
             check_loop_variable(expr_child_id(stmt.kids, 3), "变量循环首",
                                 "循环变量", stmt.loc);
+        }
+    }
+
+    bool stmt_range_may_exit_loop(const ast::Range& range,
+                                  std::uint32_t depth) const {
+        if (depth > 64) return true;
+        if (static_cast<std::uint64_t>(range.begin) + range.count >
+            program_.arena.stmt_children.size()) {
+            return true;
+        }
+        for (std::uint32_t i = 0; i < range.count; ++i) {
+            const ast::StmtId id =
+                program_.arena.stmt_children[range.begin + i];
+            if (stmt_may_exit_loop(id, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    bool stmt_contains_return_deep(ast::StmtId id,
+                                   std::uint32_t depth) const {
+        if (depth > 64) return true;
+        const ast::Stmt* stmt = ast::stmt_at(program_, id);
+        if (stmt == nullptr) return false;
+        if (stmt->kind == ast::StmtKind::Return) return true;
+        bool found = false;
+        ast::for_each_stmt_child_node(
+            program_, *stmt,
+            [&](ast::ChildNodeKind kind, std::uint32_t child) {
+                if (found || kind != ast::ChildNodeKind::Stmt) return;
+                if (stmt_contains_return_deep(child, depth + 1)) found = true;
+            });
+        return found;
+    }
+
+    bool stmt_may_exit_loop(ast::StmtId id, std::uint32_t depth) const {
+        if (depth > 64) return true;
+        const ast::Stmt* stmt = ast::stmt_at(program_, id);
+        if (stmt == nullptr) return false;
+        switch (stmt->kind) {
+            case ast::StmtKind::Break:
+            case ast::StmtKind::Return:
+                return true;
+            case ast::StmtKind::Block:
+                return stmt_range_may_exit_loop(stmt->kids, depth + 1);
+            case ast::StmtKind::If: {
+                const int cond = eval_bool_range(stmt->kids);
+                if (cond == 1) {
+                    return stmt_range_may_exit_loop(stmt->kids2, depth + 1);
+                }
+                if (cond == 0) {
+                    return stmt_range_may_exit_loop(stmt->kids3, depth + 1);
+                }
+                return stmt_range_may_exit_loop(stmt->kids2, depth + 1) ||
+                       stmt_range_may_exit_loop(stmt->kids3, depth + 1);
+            }
+            case ast::StmtKind::IfTrue: {
+                const int cond = eval_bool_range(stmt->kids);
+                if (cond == 0) {
+                    return stmt_range_may_exit_loop(stmt->kids3, depth + 1);
+                }
+                if (cond == 1) {
+                    return stmt_range_may_exit_loop(stmt->kids2, depth + 1);
+                }
+                return stmt_range_may_exit_loop(stmt->kids2, depth + 1) ||
+                       stmt_range_may_exit_loop(stmt->kids3, depth + 1);
+            }
+            case ast::StmtKind::Judge: {
+                const int head = eval_bool_range(stmt->kids);
+                if (head != 0 &&
+                    stmt_range_may_exit_loop(stmt->kids3, depth + 1)) {
+                    return true;
+                }
+                if (head == 1) return false;
+                const auto& cases = program_.arena.cases;
+                if (stmt->kids2.count == 0 ||
+                    stmt->kids2.begin >= cases.size()) {
+                    return false;
+                }
+                const std::size_t end = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(
+                        static_cast<std::uint64_t>(stmt->kids2.begin) +
+                            stmt->kids2.count,
+                        cases.size()));
+                for (std::size_t i = stmt->kids2.begin; i < end; ++i) {
+                    const ast::Case& item = cases[i];
+                    if (item.is_default != 0) {
+                        return stmt_range_may_exit_loop(item.body, depth + 1);
+                    }
+                    const int branch = eval_bool_range(item.cond);
+                    if (branch == 1) {
+                        return stmt_range_may_exit_loop(item.body, depth + 1);
+                    }
+                    if (branch != 0 &&
+                        stmt_range_may_exit_loop(item.body, depth + 1)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            case ast::StmtKind::Loop:
+                // 内层循环的 Break 只退出内层；Return 仍退出方法。
+                return stmt_contains_return_deep(id, depth + 1);
+            default:
+                return false;
         }
     }
 

@@ -176,7 +176,10 @@ Status test_w10b_unresolved() {
         !status.ok()) {
         return status;
     }
+    // ECL 名称连接错误已细分（未定义子程序→ECL_37、变量→ECL_30）；
+    // 其它未找到路径仍可能产生 BIND_NOT_FOUND。
     const std::uint32_t not_found =
+        result.count("ECL_37") + result.count("ECL_30") +
         result.count(bind::diagnostic_code_not_found());
     g_w10b_stats.notfound += not_found;
     if (result.stats.errors != 2 || not_found != 2) {
@@ -190,7 +193,8 @@ Status test_w10b_unresolved() {
         if (diagnostic.severity != bind::Severity::Error) {
             return fail("w10b unresolved: severity");
         }
-        if (diagnostic.code == bind::diagnostic_code_not_found()) {
+        if (diagnostic.code == bind::diagnostic_code_not_found() ||
+            diagnostic.code == "ECL_37" || diagnostic.code == "ECL_30") {
             // W9d：未解析引用必须带 txt 文件:行:列。
             if (diagnostic.file != "代码/main.e.txt" || diagnostic.line == 0 ||
                 diagnostic.column == 0) {
@@ -209,7 +213,8 @@ Status test_w10b_unresolved() {
         return fail("w10b unresolved: check exit=" +
                     std::to_string(cli.code));
     }
-    if (cli.out.find("BIND_NOT_FOUND") == std::string::npos) {
+    if (cli.out.find("ECL_37") == std::string::npos ||
+        cli.out.find("ECL_30") == std::string::npos) {
         return fail("w10b unresolved: check output missing code");
     }
     return {};
@@ -485,7 +490,7 @@ Status test_w10b_inheritance() {
          ".继承 A\n"
          ".子程序 方法B, 整数型\n"
          "    返回 (0)\n",
-         "DECL_CYCLE"},
+         "ECL_10113"},
         {"member_override",
          ".版本 2\n"
          ".支持库 krnln\n"
@@ -625,11 +630,13 @@ Status test_w10b_decl_duplicates() {
             !status.ok()) {
             return status;
         }
-        // 批73：同一方法内参数/局部重名映射 ECL_10138；其余类别仍是
-        // DECL_DUPLICATE。本用例只关心“有无重复诊断”。
+        // 批73：同一方法内参数/局部重名映射 ECL_10138；参数+参数 ECL_10137；
+        // 常量重复 ECL_10133；其余类别仍是 DECL_DUPLICATE。本用例只关心
+        // “有无重复诊断”。
         const std::uint32_t declarations =
             result.count(bind::diagnostic_code_decl_duplicate()) +
-            result.count("ECL_10138");
+            result.count("ECL_10138") + result.count("ECL_10137") +
+            result.count("ECL_10133");
         if ((declarations != 0) != item.expect_decl) {
             return fail(std::string("w10b decl dup ") + item.name +
                         ": decl=" + std::to_string(declarations));
@@ -639,7 +646,9 @@ Status test_w10b_decl_duplicates() {
             bool located = false;
             for (const bind::BindDiagnostic& diagnostic : result.diagnostics) {
                 if (diagnostic.code != bind::diagnostic_code_decl_duplicate() &&
-                    diagnostic.code != "ECL_10138") {
+                    diagnostic.code != "ECL_10138" &&
+                    diagnostic.code != "ECL_10137" &&
+                    diagnostic.code != "ECL_10133") {
                     continue;
                 }
                 if (!diagnostic.file.empty() && diagnostic.line != 0 &&
@@ -2646,8 +2655,8 @@ Status test_w38_window_properties() {
         !status.ok()) {
         return status;
     }
-    if (plain_result.ok() || plain_result.count(bind::diagnostic_code_not_found()) == 0) {
-        return fail("w38_window_properties: 非窗口程序集裸 标题 未报 BIND_NOT_FOUND");
+    if (plain_result.ok() || plain_result.count("ECL_30") == 0) {
+        return fail("w38_window_properties: 非窗口程序集裸 标题 未报 ECL_30");
     }
     return {};
 }
@@ -4902,10 +4911,13 @@ Status test_b101e_isempty_all_bind() {
          ".版本 2\n"
          ".支持库 krnln\n"
          ".程序集 main\n"
-         ".子程序 _启动子程序, 整数型\n"
+         ".子程序 f\n"
          ".参数 a, 整数型, 参考 可空\n"
          ".局部变量 ok, 逻辑型\n"
          "    ok ＝ 是否为空 (a)\n"
+         ".子程序 _启动子程序, 整数型\n"
+         ".局部变量 x, 整数型\n"
+         "    f (x)\n"
          "    返回 (0)\n"}};
     if (auto status =
             w10b_make_project(control_files, control_directory);
@@ -8768,8 +8780,8 @@ Status test_b101_imported_dup_const_scope() {
         options.fixed_tags = {0x04000001u, 0x18000001u, 0x18000002u};
         auto bound = bind::bind_program(program, options);
         if (!bound.ok()) return fail(bound.status().to_string());
-        if (bound.value().count(bind::diagnostic_code_decl_duplicate()) != 1) {
-            return fail("b101 local dup const: 未报 DECL_DUPLICATE detail=" +
+        if (bound.value().count("ECL_10133") != 1) {
+            return fail("b101 local dup const: 未报 ECL_10133 detail=" +
                         c26_detail(bound.value()));
         }
     }
@@ -13143,6 +13155,7 @@ Status test_ecl_ctrl_context_legal() {
          "    .默认\n"
          "    .判断结束\n"
          "    .判断循环首 (1 ＝ 1)\n"
+         "        跳出循环 ()\n"
          "    .判断循环尾 ()\n"
          "    .循环判断首 ()\n"
          "    .循环判断尾 (b)\n"
@@ -15011,6 +15024,384 @@ Status test_t2e_window_member_declared_tags() {
     return {};
 }
 
+// ---------- 2026-12-19 错误代码对拍批次 ----------
+// 故意构造的错误程序：ECL 报错而 ecxx 曾放行/报错不准的用例回归。
+// 证据：tmp/errprobe（对拍探针），黄金标准 D:\e\ecl 1.2.5.7。
+Status errprobe_run_check(
+    const char* name,
+    const std::vector<std::pair<std::string, std::string>>& files,
+    int expect_rc, const std::vector<std::string>& must_contain,
+    const std::vector<std::string>& must_not_contain = {}) {
+    std::vector<std::pair<std::string, std::string>> all;
+    all.push_back({"配置.config.json", w10b_config(name)});
+    all.insert(all.end(), files.begin(), files.end());
+    std::string directory;
+    if (auto status = w10b_make_project(all, directory); !status.ok()) {
+        return status;
+    }
+    const CliResult result = run_cli({"check", directory});
+    remove_directory_tree(directory);
+    const std::string combined = result.out + result.err;
+    if (result.code != expect_rc) {
+        return fail(std::string(name) + ": rc=" +
+                    std::to_string(result.code) + " expect " +
+                    std::to_string(expect_rc) + " out=" + combined);
+    }
+    for (const std::string& needle : must_contain) {
+        if (combined.find(needle) == std::string::npos) {
+            return fail(std::string(name) + ": missing " + needle +
+                        " out=" + combined);
+        }
+    }
+    for (const std::string& needle : must_not_contain) {
+        if (combined.find(needle) != std::string::npos) {
+            return fail(std::string(name) + ": unexpected " + needle +
+                        " out=" + combined);
+        }
+    }
+    return {};
+}
+
+std::pair<std::string, std::string> errprobe_main(const std::string& body) {
+    return {"代码/main.static.e.txt",
+            ".版本 2\n.支持库 krnln\n.程序集 main\n" + body};
+}
+
+Status test_errprobe_loop_and_index() {
+    if (auto status = errprobe_run_check(
+            "errprobe_break_outside",
+            {errprobe_main(
+                ".子程序 _启动子程序, 整数型\n    跳出循环 ()\n    返回 (0)\n")},
+            1, {"ECL_10068", "只能在循环中使用"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_continue_outside",
+            {errprobe_main(
+                ".子程序 _启动子程序, 整数型\n    到循环尾 ()\n    返回 (0)\n")},
+            1, {"ECL_10067", "只能在循环中使用"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_scalar_index_int",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           ".局部变量 a, 整数型\n"
+                           "    标准输出 (, 到文本 (a [1]) ＋ 字符 (10))\n"
+                           "    返回 (0)\n")},
+            1, {"ECL_10031", "变量指定格式错误"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_scalar_index_text",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           ".局部变量 s, 文本型\n"
+                           "    标准输出 (, s [1])\n"
+                           "    返回 (0)\n")},
+            1, {"ECL_10031"}); !status.ok()) {
+        return status;
+    }
+    // 正例：循环内控制、数组/字节集/结构数组成员下标合法；不可达方法
+    // 中的循环外控制与标量下标 ECL 不检查（check rc=0）。
+    if (auto status = errprobe_run_check(
+            "errprobe_index_loop_ok",
+            {errprobe_main(
+                 ".子程序 never_called\n"
+                 "    跳出循环 ()\n"
+                 ".子程序 _启动子程序, 整数型\n"
+                 ".局部变量 a, 整数型, , “3”\n"
+                 ".局部变量 b, 字节集\n"
+                 ".局部变量 i, 整数型\n"
+                 "    a [1] ＝ 1\n"
+                 "    标准输出 (, 到文本 (a [1]) ＋ 到文本 (b [1]) ＋ 字符 (10))\n"
+                 "   .计次循环首 (3, i)\n"
+                 "       跳出循环 ()\n"
+                 "   .计次循环尾 ()\n"
+                 "    返回 (0)\n"),
+             {"自定义类型.e.txt", ".版本 2\n.数据类型 带数组\n.成员 v, 整数型, , “2”\n"},
+             {"代码/more.e.txt", ".版本 2\n.支持库 krnln\n.程序集 more\n"
+              ".子程序 f\n.参数 p, 带数组, 参考\n    p.v [1] ＝ 2\n"}},
+            0, {"errors=0"}, {"ECL_10031", "ECL_10067", "ECL_10068"}); !status.ok()) {
+        return status;
+    }
+    return {};
+}
+
+Status test_errprobe_dead_loop_and_loops() {
+    if (auto status = errprobe_run_check(
+            "errprobe_dead_loop",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           "   .判断循环首 (真)\n"
+                           "       标准输出 (, “x”)\n"
+                           "   .判断循环尾 ()\n"
+                           "    返回 (0)\n")},
+            1, {"ECL_10064", "发现死循环代码"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_dead_loop_const_false_break",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           "   .判断循环首 (1 ＝ 1)\n"
+                           "       .如果 (假)\n"
+                           "           跳出循环 ()\n"
+                           "       .如果结束\n"
+                           "   .判断循环尾 ()\n"
+                           "    返回 (0)\n")},
+            1, {"ECL_10064"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_dead_loop_return_ok",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           "   .判断循环首 (真)\n"
+                           "       返回 (0)\n"
+                           "   .判断循环尾 ()\n"
+                           "    返回 (0)\n")},
+            0, {"errors=0"}, {"ECL_10064"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_loop_head_extra",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           ".局部变量 i, 整数型\n"
+                           "   .变量循环首 (1, 10, 1, i, 5)\n"
+                           "   .变量循环尾 ()\n"
+                           "    返回 (0)\n")},
+            1, {"ECL_10045", "变量循环首"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_copy_array_mismatch",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           ".局部变量 a, 整数型, , “0”\n"
+                           ".局部变量 b, 文本型, , “0”\n"
+                           "    复制数组 (a, b)\n"
+                           "    返回 (0)\n")},
+            1, {"ECL_10044", "数组"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_chain_literal",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           "    连续赋值 (1, 2)\n"
+                           "    返回 (0)\n")},
+            1, {"ECL_10051", "连续赋值"}); !status.ok()) {
+        return status;
+    }
+    return {};
+}
+
+Status test_errprobe_assign_return_compare() {
+    if (auto status = errprobe_run_check(
+            "errprobe_assign_call",
+            {errprobe_main(".子程序 f, 整数型\n    返回 (1)\n"
+                           ".子程序 _启动子程序, 整数型\n"
+                           "    f () ＝ 2\n    返回 (0)\n")},
+            1, {"ECL_10051"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_assign_void_call",
+            {errprobe_main(".子程序 f\n    标准输出 (, “x”)\n"
+                           ".子程序 _启动子程序, 整数型\n"
+                           "    f () ＝ 2\n    返回 (0)\n")},
+            1, {"ECL_10066"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_assign_literal",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           "    1 ＝ 2\n    返回 (0)\n")},
+            1, {"ECL_10051"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_return_multi",
+            {errprobe_main(".子程序 f, 整数型\n    返回 (1, 2)\n"
+                           ".子程序 _启动子程序, 整数型\n"
+                           "    f ()\n    返回 (0)\n")},
+            1, {"ECL_10045", "返回"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_compare_both_literals",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           ".局部变量 b, 逻辑型\n"
+                           "    b ＝ (1 ＝ “x”)\n    返回 (0)\n")},
+            1, {"ECL_10075"}, {"ECL_10044"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_compare_const_literal",
+            {{"常量.e.txt", ".版本 2\n.常量 c, “1”\n"},
+             errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           ".局部变量 b, 逻辑型\n"
+                           "    b ＝ (#c ＝ “x”)\n    返回 (0)\n")},
+            1, {"ECL_10075"}, {"ECL_10044"}); !status.ok()) {
+        return status;
+    }
+    // 一侧变量仍 10044（不是 10075）。
+    if (auto status = errprobe_run_check(
+            "errprobe_compare_var_mismatch",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           ".局部变量 i, 整数型\n"
+                           ".局部变量 s, 文本型\n"
+                           ".局部变量 b, 逻辑型\n"
+                           "    b ＝ (i ＝ s)\n    返回 (0)\n")},
+            1, {"ECL_10044"}, {"ECL_10075"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_if_two_args",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           ".如果 (真, 假)\n    标准输出 (, “a”)\n"
+                           ".如果结束\n    返回 (0)\n")},
+            1, {"ECL_10045", "如果"}); !status.ok()) {
+        return status;
+    }
+    return {};
+}
+
+Status test_errprobe_decl_codes() {
+    if (auto status = errprobe_run_check(
+            "errprobe_dup_param",
+            {errprobe_main(".子程序 f, 整数型\n.参数 a, 整数型\n"
+                           ".参数 a, 整数型\n    返回 (a)\n"
+                           ".子程序 _启动子程序, 整数型\n    f (1)\n    返回 (0)\n")},
+            1, {"ECL_10137", "另一参数重名"}, {"ECL_10138"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_dup_asm_var",
+            {errprobe_main(".程序集变量 g, 整数型\n.程序集变量 g, 文本型\n"
+                           ".子程序 _启动子程序, 整数型\n    g ＝ 1\n    返回 (0)\n")},
+            1, {"ECL_10135", "程序集变量名称"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_dup_const",
+            {{"常量.e.txt", ".版本 2\n.常量 c, “1”\n.常量 c, “2”\n"},
+             errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           "    标准输出 (, #c)\n    返回 (0)\n")},
+            1, {"ECL_10133", "常量或资源名称"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_dup_local",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           ".局部变量 a, 整数型\n.局部变量 a, 整数型\n"
+                           "    返回 (0)\n")},
+            1, {"ECL_10138"}); !status.ok()) {
+        return status;
+    }
+    return {};
+}
+
+Status test_errprobe_not_found_codes() {
+    if (auto status = errprobe_run_check(
+            "errprobe_undef_var",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           "    标准输出 (, 到文本 (不存在变量))\n    返回 (0)\n")},
+            1, {"ECL_30", "找不到指定的变量名称"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_undef_member",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           ".局部变量 a, 整数型\n"
+                           "    标准输出 (, 到文本 (a.不存在))\n    返回 (0)\n")},
+            1, {"ECL_34", "找不到指定的对象成员名称"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_undef_member_cmd",
+            {{"代码/盒.class.e.txt",
+              ".版本 2\n.支持库 krnln\n.程序集 盒\n.程序集变量 v, 整数型\n"
+              ".子程序 取, 整数型, 公开\n    返回 (v)\n"},
+             errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           ".局部变量 c, 盒\n    c.不存在 ()\n    返回 (0)\n")},
+            1, {"ECL_36", "找不到指定的对象成员命令名称"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_undef_call",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           "    不存在的方法 ()\n    返回 (0)\n")},
+            1, {"ECL_37", "命令／子程序／Dll命令调用名称"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_undef_const",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           "    标准输出 (, 到文本 (#不存在))\n    返回 (0)\n")},
+            1, {"ECL_55", "找不到指定的常量名称"}); !status.ok()) {
+        return status;
+    }
+    return {};
+}
+
+Status test_errprobe_override_startup_recursion() {
+    const char* kBase =
+        ".版本 2\n.支持库 krnln\n.程序集 基\n"
+        ".子程序 取, 整数型, 公开\n.参数 a, 整数型\n    返回 (a)\n";
+    if (auto status = errprobe_run_check(
+            "errprobe_override_mismatch",
+            {{"代码/基.class.e.txt", kBase},
+             {"代码/派.class.e.txt",
+              ".版本 2\n.支持库 krnln\n.程序集 派\n.继承 基\n"
+              ".子程序 取, 文本型, 公开\n.参数 a, 整数型\n    返回 (“x”)\n"},
+             errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           ".局部变量 d, 派\n    d.取 (1)\n    返回 (0)\n")},
+            1, {"ECL_10117", "调用定义格式却不相同"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_override_same_ok",
+            {{"代码/基.class.e.txt", kBase},
+             {"代码/派.class.e.txt",
+              ".版本 2\n.支持库 krnln\n.程序集 派\n.继承 基\n"
+              ".子程序 取, 整数型, 公开\n.参数 b, 整数型\n    返回 (b ＋ 1)\n"},
+             errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           ".局部变量 d, 派\n    d.取 (1)\n    返回 (0)\n")},
+            0, {"errors=0"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_startup_ret",
+            {errprobe_main(".子程序 _启动子程序, 文本型\n    返回 (“x”)\n")},
+            1, {"ECL_10020", "启动子程序格式错误"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_startup_param",
+            {errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           ".参数 a, 整数型\n    返回 (0)\n")},
+            1, {"ECL_10020"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_struct_recursion",
+            {{"自定义类型.e.txt",
+              ".版本 2\n.数据类型 甲\n.成员 b, 乙\n.数据类型 乙\n.成员 a, 甲\n"},
+             errprobe_main(".子程序 _启动子程序, 整数型\n"
+                           ".局部变量 p, 甲\n    返回 (0)\n")},
+            1, {"ECL_10017", "被递归嵌套定义"}); !status.ok()) {
+        return status;
+    }
+    if (auto status = errprobe_run_check(
+            "errprobe_inherit_cycle",
+            {{"代码/甲.class.e.txt",
+              ".版本 2\n.支持库 krnln\n.程序集 甲\n.继承 乙\n"
+              ".程序集变量 x, 整数型\n"},
+             {"代码/乙.class.e.txt",
+              ".版本 2\n.支持库 krnln\n.程序集 乙\n.继承 甲\n"
+              ".程序集变量 y, 整数型\n"},
+             errprobe_main(".子程序 _启动子程序, 整数型\n    返回 (0)\n")},
+            1, {"ECL_10113", "私有成员形成数据类型定义递归嵌套"}); !status.ok()) {
+        return status;
+    }
+    return {};
+}
+
 constexpr TestCase kW10DTests[] = {
     // t2e 模块裁剪：多模块平坦程序集各自保留 / 窗口成员 TAG 登记。
     {"t2e_prune_multi_flat_assemblies", TestGroup::kAst,
@@ -15397,6 +15788,21 @@ constexpr TestCase kW10DTests[] = {
     // B104：致命错误立即停止，不产出/不覆盖产物，不继续后续阶段日志。
     {"b104_fatal_error_stops_before_output", TestGroup::kEmit,
      &test_b104_fatal_error_stops_before_output},
+    // 2026-12-19 错误代码对拍：循环外控制/标量下标/非左值赋值/返回多参/
+    // 字面量比较 10075/声明码 10133·10135·10137/名称连接 30·34·36·37·55/
+    // 覆盖 10117/启动格式 10020/类型递归 10017·10113。
+    {"errprobe_loop_and_index", TestGroup::kEmit,
+     &test_errprobe_loop_and_index},
+    {"errprobe_dead_loop_and_loops", TestGroup::kEmit,
+     &test_errprobe_dead_loop_and_loops},
+    {"errprobe_assign_return_compare", TestGroup::kEmit,
+     &test_errprobe_assign_return_compare},
+    {"errprobe_decl_codes", TestGroup::kEmit,
+     &test_errprobe_decl_codes},
+    {"errprobe_not_found_codes", TestGroup::kEmit,
+     &test_errprobe_not_found_codes},
+    {"errprobe_override_startup_recursion", TestGroup::kEmit,
+     &test_errprobe_override_startup_recursion},
 };
 
 void RegisterBindTests(TestRegistry& registry) {

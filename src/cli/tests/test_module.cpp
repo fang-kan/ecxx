@@ -518,8 +518,8 @@ Status test_w6b_modules() {
         remove_directory_tree(directory);
         return fail("w6b c: 私有方法调用未被拒绝");
     }
-    if (exe_run_c.err.find("BIND_NOT_FOUND") == std::string::npos ||
-        exe_run_c.err.find("模块私有方法") == std::string::npos) {
+    if (exe_run_c.err.find("ECL_37") == std::string::npos ||
+        exe_run_c.err.find("私有") == std::string::npos) {
         remove_directory_tree(directory);
         return fail("w6b c: 私有方法诊断不明确: " + exe_run_c.err);
     }

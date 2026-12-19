@@ -143,6 +143,7 @@ public:
                 continue;
             }
             current_method_index_ = i;
+            loop_depth_ = 0;
             // C40-2：调用实参的表达式类型推断按当前方法变量作用域解析。
             type_options_.method_var_by_tag = symbols_.var_scope(i);
             visit_stmt(program_.methods[i].body);
@@ -197,6 +198,8 @@ private:
     std::unordered_set<std::uint32_t> imported_class_tags_;
     // 窗口程序集 TAG 集合（显式 asm_tag + 按窗口名/事件方法回退解析）。
     std::unordered_set<std::uint32_t> window_assembly_tags_;
+    // 当前遍历位置的外围循环层数（Loop 节点 enter/leave 维护）。
+    std::uint32_t loop_depth_ = 0;
 
     void add_error(BindDiagnostic diagnostic) {
         ++result_.stats.errors;
@@ -1156,6 +1159,45 @@ private:
             }
         }
 
+        // 2026-12-19（错误代码对拍）：`复制数组`（58）目标/源数组元素类型
+        // 必须兼容；ECL 报 10044 源数组→目标数组（`复制数组(整数数组,
+        // 文本数组)` 实测“不能将“文本型 数组”数据转换到“整数型 数组”
+        // 数据。”）。
+        if (target.kind == Target::Kind::Lib && !target.member &&
+            ref.lib == 0 && ref.tag == 58 && explicit_count == 2 &&
+            method_reachable(method_index)) {
+            const std::uint32_t dst_pos = args.begin + start;
+            const std::uint32_t src_pos = dst_pos + 1;
+            if (src_pos < program_.arena.expr_children.size()) {
+                const ast::ExprId dst_id =
+                    program_.arena.expr_children[dst_pos];
+                const ast::ExprId src_id =
+                    program_.arena.expr_children[src_pos];
+                ValueType dst = type_index_.infer(type_options_, dst_id);
+                ValueType src = type_index_.infer(type_options_, src_id);
+                if (dst.array && src.array && dst.code != 0 &&
+                    src.code != 0 &&
+                    dst.code != kReturnCheckUnknownType &&
+                    src.code != kReturnCheckUnknownType &&
+                    dst.code != kTypeGeneric && src.code != kTypeGeneric &&
+                    dst.code != src.code) {
+                    dst.array = true;
+                    src.array = true;
+                    dst.dims = 1;
+                    src.dims = 1;
+                    add_call_error(
+                        kArgTypeMismatch, ref, target.name,
+                        "错误(10044): 不能将“" +
+                            type_index_.display_name(src, type_options_) +
+                            "”数据转换到“" +
+                            type_index_.display_name(dst, type_options_) +
+                            "”数据。",
+                        loc, method_index);
+                    return;
+                }
+            }
+        }
+
         // 成员命令未识别出接收者时，实参到参数表的下标偏移不可靠，
         // 只做数量检查，不做逐参形态/类型检查。
         if (target.member && !receiver_present) return;
@@ -1740,6 +1782,206 @@ private:
         return program_.arena.expr_children[args.begin] == receiver;
     }
 
+    // 2026-12-19（错误代码对拍）：语句/表达式静态检查。
+    // 均只在可达方法内报告（CallChecker::run 已按可达集过滤）。
+    void add_stmt_error(const char* code, std::string message,
+                        const ast::SourceLoc& loc,
+                        std::uint32_t method_index) {
+        BindDiagnostic diagnostic;
+        diagnostic.code = code;
+        diagnostic.message = std::move(message);
+        diagnostic.file = loc.file_id != 0 ? text_of(program_, loc.file_id)
+                                           : options_.source_name;
+        diagnostic.line = loc.line;
+        diagnostic.column = loc.column;
+        diagnostic.method_index = method_index;
+        diagnostic.method_tag = method_index < program_.methods.size()
+                                    ? program_.methods[method_index].tag
+                                    : 0;
+        diagnostic.code_offset = loc.byte_offset;
+        add_error(std::move(diagnostic));
+    }
+
+    // 数组变量判据（与 array_variable_element/形参标志一致）：声明维数 >0、
+    // flags bit3（数组形参/数组标志）或类型码数组返回位。
+    static bool var_is_array(const ast::VarDecl& var) {
+        return var.dims > 0 || (var.flags & 8u) != 0 ||
+               (var.type & 0x20000000u) != 0;
+    }
+
+    // `var[i]` 的基必须是数组/字节集（ECL 10031 变量指定格式错误）。
+    void check_index_base(const ast::Expr& expr) {
+        if (expr.expr_a == 0) return;
+        const ast::Expr* base = ast::expr_at(program_, expr.expr_a);
+        if (base == nullptr) return;
+        // 嵌套下标只检查最内层基（a[i][j] 由内层 Index 负责）；ECL 对
+        // 已声明数组的多层下标不报 10031。
+        if (base->kind == ast::ExprKind::Index) return;
+        if (base->kind != ast::ExprKind::RefExpr &&
+            base->kind != ast::ExprKind::Member) {
+            return;  // 调用结果/字面量等无法静态证明的基保守跳过
+        }
+        const ast::Ref* ref = ast::ref_at(program_, base->ref);
+        if (ref == nullptr || ref->bound == 0 || ref->tag == 0) return;
+        const std::uint32_t index =
+            symbols_.var_index_for_tag(ref->tag, current_method_index_);
+        if (index == UINT32_MAX || index >= program_.vars.size()) return;
+        const ast::VarDecl& var = program_.vars[index];
+        if (var_is_array(var)) return;
+        if ((var.type & ~0x20000000u) == kTypeBinary) return;  // 字节集下标合法
+        if (var.type == 0) return;  // 未声明类型：保守跳过
+        BindDiagnostic diagnostic;
+        diagnostic.code = "ECL_10031";
+        diagnostic.name = text_of(program_, var.name);
+        diagnostic.message = "错误(10031): 变量指定格式错误。";
+        diagnostic.ref_kind = ast::RefKind::Variable;
+        diagnostic.file = expr.loc.file_id != 0
+                              ? text_of(program_, expr.loc.file_id)
+                              : options_.source_name;
+        diagnostic.line = expr.loc.line;
+        diagnostic.column = expr.loc.column;
+        diagnostic.method_index = current_method_index_;
+        diagnostic.method_tag =
+            current_method_index_ < program_.methods.size()
+                ? program_.methods[current_method_index_].tag
+                : 0;
+        diagnostic.code_offset = expr.loc.byte_offset;
+        add_error(std::move(diagnostic));
+    }
+
+    // 赋值目标必须是变量/成员/数组成员或下标；ECL 10051（调用结果为
+    // 无返回值时为 10066）。
+    void check_assign_target(const ast::Stmt& stmt) {
+        if (stmt.expr_a == 0) return;
+        const ast::Expr* lhs = ast::expr_at(program_, stmt.expr_a);
+        if (lhs == nullptr) return;
+        switch (lhs->kind) {
+            case ast::ExprKind::RefExpr:
+            case ast::ExprKind::Member:
+            case ast::ExprKind::Index:
+                return;
+            case ast::ExprKind::CallExpr: {
+                const ValueType value =
+                    type_index_.infer(type_options_, stmt.expr_a);
+                if (value.void_call) {
+                    add_stmt_error(
+                        "ECL_10066",
+                        "错误(10066): 用作提供参数数据的子语句未返回数据。",
+                        stmt.loc, current_method_index_);
+                } else {
+                    add_stmt_error(
+                        "ECL_10051",
+                        "错误(10051): “赋值”库命令的参数“被赋值的变量或变量数组”"
+                        "需要直接提供数组或非数组变量。",
+                        stmt.loc, current_method_index_);
+                }
+                return;
+            }
+            case ast::ExprKind::Literal:
+            case ast::ExprKind::Binary:
+            case ast::ExprKind::Unary:
+            case ast::ExprKind::Array:
+                add_stmt_error(
+                    "ECL_10051",
+                    "错误(10051): “赋值”库命令的参数“被赋值的变量或变量数组”"
+                    "需要直接提供数组或非数组变量。",
+                    stmt.loc, current_method_index_);
+                return;
+            case ast::ExprKind::RawExpr:
+                return;
+        }
+    }
+
+    // 连续赋值目标必须是左值（非左值 ECL/emit 均拒绝）。
+    void check_chain_targets(const ast::Stmt& stmt) {
+        for (std::uint32_t i = 0; i < stmt.kids.count; ++i) {
+            const std::uint64_t pos =
+                static_cast<std::uint64_t>(stmt.kids.begin) + i;
+            if (pos >= program_.arena.expr_children.size()) break;
+            const ast::ExprId id = program_.arena.expr_children[pos];
+            const ast::Expr* lhs = ast::expr_at(program_, id);
+            if (lhs == nullptr) continue;
+            switch (lhs->kind) {
+                case ast::ExprKind::RefExpr:
+                case ast::ExprKind::Member:
+                case ast::ExprKind::Index:
+                case ast::ExprKind::RawExpr:
+                    continue;
+                case ast::ExprKind::CallExpr: {
+                    const ValueType value =
+                        type_index_.infer(type_options_, id);
+                    if (value.void_call) {
+                        add_stmt_error(
+                            "ECL_10066",
+                            "错误(10066): 用作提供参数数据的子语句未返回数据。",
+                            stmt.loc, current_method_index_);
+                    } else {
+                        add_stmt_error(
+                            "ECL_10051",
+                            "错误(10051): “连续赋值”库命令的参数“被赋值的变量"
+                            "或变量数组”需要直接提供数组或非数组变量。",
+                            stmt.loc, current_method_index_);
+                    }
+                    continue;
+                }
+                case ast::ExprKind::Literal:
+                case ast::ExprKind::Binary:
+                case ast::ExprKind::Unary:
+                case ast::ExprKind::Array:
+                    add_stmt_error(
+                        "ECL_10051",
+                        "错误(10051): “连续赋值”库命令的参数“被赋值的变量或"
+                        "变量数组”需要直接提供数组或非数组变量。",
+                        stmt.loc, current_method_index_);
+                    continue;
+            }
+        }
+    }
+
+    void enter_expr(ast::ExprId, const ast::Expr& expr) override {
+        if (expr.kind == ast::ExprKind::Index) check_index_base(expr);
+    }
+
+    void enter_stmt(ast::StmtId, const ast::Stmt& stmt) override {
+        switch (stmt.kind) {
+            case ast::StmtKind::Loop:
+                ++loop_depth_;
+                return;
+            case ast::StmtKind::Break:
+                if (loop_depth_ == 0) {
+                    add_stmt_error(
+                        "ECL_10068",
+                        "错误(10068): “跳出循环”语句只能在循环中使用。",
+                        stmt.loc, current_method_index_);
+                }
+                return;
+            case ast::StmtKind::Continue:
+                if (loop_depth_ == 0) {
+                    add_stmt_error(
+                        "ECL_10067",
+                        "错误(10067): “到循环尾”语句只能在循环中使用。",
+                        stmt.loc, current_method_index_);
+                }
+                return;
+            case ast::StmtKind::Return:
+                if (stmt.kids.count > 1) {
+                    add_stmt_error(
+                        "ECL_10045",
+                        "错误(10045): 调用库命令“返回”时传递了过多的参数。",
+                        stmt.loc, current_method_index_);
+                }
+                return;
+            case ast::StmtKind::Assign:
+                check_assign_target(stmt);
+                return;
+            case ast::StmtKind::AssignChain:
+                check_chain_targets(stmt);
+                return;
+            default:
+                return;
+        }
+    }
+
     void leave_expr(ast::ExprId expr_id, const ast::Expr& expr) override {
         if (expr.kind != ast::ExprKind::CallExpr) return;
         const auto* extra = ast::extra_at(program_, expr.extra);
@@ -1756,6 +1998,9 @@ private:
     }
 
     void leave_stmt(ast::StmtId stmt_id, const ast::Stmt& stmt) override {
+        if (stmt.kind == ast::StmtKind::Loop && loop_depth_ > 0) {
+            --loop_depth_;
+        }
         if (stmt.kind != ast::StmtKind::CallStmt) return;
         if (const ast::Ref* ref = ast::ref_at(program_, stmt.ref)) {
             const auto* extra = ast::extra_at(program_, stmt.extra);
@@ -2958,6 +3203,249 @@ void check_dll_return_types(const ast::Program& program,
     }
 }
 
+// 2026-12-19（错误代码对拍）：入口 `_启动子程序` 格式必须无参数并返回整数。
+void check_startup_signature(const ast::Program& program,
+                             const BindOptions& options, BindResult& result) {
+    std::unordered_set<std::uint32_t> imported(
+        options.imported_method_tags.begin(),
+        options.imported_method_tags.end());
+    for (const ast::Method& method : program.methods) {
+        if (text_of(program, method.name) != "_启动子程序") continue;
+        if (!options.module_project && method.tag != 0 &&
+            imported.find(method.tag) != imported.end()) {
+            continue;
+        }
+        const std::uint32_t ret = method.ret_type;
+        // 2u：部分合成 AST 自测用历史简化整数码；真实 AST 为 0x80000301。
+        const bool ret_ok = ret == kTypeInt || ret == 0 ||
+                            ret == 0x80000001u || ret == 2u;
+        if (method.params.count == 0 && ret_ok) continue;
+        BindDiagnostic diagnostic;
+        diagnostic.code = "ECL_10020";
+        diagnostic.name = "_启动子程序";
+        diagnostic.message =
+            "错误(10020): 启动子程序格式错误，应该是无任何参数并返回一个整数。";
+        const ast::SourceLoc& loc = method.loc;
+        diagnostic.file = loc.file_id != 0 ? text_of(program, loc.file_id)
+                                           : options.source_name;
+        diagnostic.line = loc.line;
+        diagnostic.column = loc.column;
+        diagnostic.code_offset = loc.byte_offset;
+        diagnostic.method_tag = method.tag;
+        result.diagnostics.push_back(std::move(diagnostic));
+    }
+}
+
+namespace {
+
+// 继承覆盖的“调用定义格式”比较：返回类型、公开属性、参数个数、各参数类型
+// 以及 参考/可空/数组 标志（参数名不参与；ECL 10117 实测）。
+bool method_call_format_equal(const ast::Program& program,
+                              const ast::Method& derived,
+                              const ast::Method& base) {
+    if (derived.ret_type != base.ret_type) return false;
+    if ((derived.attr & 0x8u) != (base.attr & 0x8u)) return false;
+    if (derived.params.count != base.params.count) return false;
+    for (std::uint32_t i = 0; i < derived.params.count; ++i) {
+        const std::uint64_t di =
+            static_cast<std::uint64_t>(derived.params.begin) + i;
+        const std::uint64_t bi =
+            static_cast<std::uint64_t>(base.params.begin) + i;
+        if (di >= program.vars.size() || bi >= program.vars.size()) {
+            return false;
+        }
+        const ast::VarDecl& pa = program.vars[static_cast<std::size_t>(di)];
+        const ast::VarDecl& pb = program.vars[static_cast<std::size_t>(bi)];
+        if (pa.type != pb.type) return false;
+        if ((pa.flags & 0x0Eu) != (pb.flags & 0x0Eu)) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+// 2026-12-19（错误代码对拍）：继承类中同名方法必须与基类方法“调用定义
+// 格式”相同，否则 ECL 报 10117。
+void check_class_overrides(const ast::Program& program,
+                           const Symbols& symbols, const BindOptions& options,
+                           BindResult& result) {
+    if (program.assemblies.empty()) return;
+    std::unordered_map<std::uint32_t, std::vector<const ast::Method*>>
+        methods_by_owner;
+    methods_by_owner.reserve(program.assemblies.size() * 2 + 1);
+    for (const ast::Method& method : program.methods) {
+        if (method.owner == 0) continue;
+        methods_by_owner[method.owner].push_back(&method);
+    }
+    std::unordered_set<std::uint32_t> imported_methods(
+        options.imported_method_tags.begin(),
+        options.imported_method_tags.end());
+    for (std::uint32_t i = 0; i < program.assemblies.size(); ++i) {
+        const ast::Assembly& assembly = program.assemblies[i];
+        if (assembly.base == 0) continue;
+        const std::string name = text_of(program, assembly.name);
+        if (name == kHiddenTempModuleName || is_hidden_internal_name(name)) {
+            continue;
+        }
+        bool cycle = false;
+        const std::vector<std::uint32_t> chain =
+            symbols.assembly_chain(i, cycle);
+        if (cycle || chain.size() <= 1) continue;
+        const auto owned = methods_by_owner.find(assembly.tag);
+        if (owned == methods_by_owner.end()) continue;
+        for (const ast::Method* derived : owned->second) {
+            if (!options.module_project && derived->tag != 0 &&
+                imported_methods.find(derived->tag) !=
+                    imported_methods.end()) {
+                continue;
+            }
+            const std::string method_name = text_of(program, derived->name);
+            if (method_name.empty()) continue;
+            const ast::Method* base_match = nullptr;
+            for (const std::uint32_t ancestor : chain) {
+                if (ancestor == i || ancestor >= program.assemblies.size()) {
+                    continue;
+                }
+                const auto found = methods_by_owner.find(
+                    program.assemblies[ancestor].tag);
+                if (found == methods_by_owner.end()) continue;
+                for (const ast::Method* candidate : found->second) {
+                    if (text_of(program, candidate->name) == method_name) {
+                        base_match = candidate;
+                        break;
+                    }
+                }
+                if (base_match != nullptr) break;
+            }
+            if (base_match == nullptr) continue;
+            if (method_call_format_equal(program, *derived, *base_match)) {
+                continue;
+            }
+            BindDiagnostic diagnostic;
+            diagnostic.code = "ECL_10117";
+            diagnostic.name = method_name;
+            diagnostic.message =
+                "错误(10117): 在继承类中定义的方法“" + method_name +
+                "”与其基类的方法名称相同但调用定义格式却不相同。";
+            const ast::SourceLoc& loc = derived->loc;
+            diagnostic.file = loc.file_id != 0
+                                  ? text_of(program, loc.file_id)
+                                  : options.source_name;
+            diagnostic.line = loc.line;
+            diagnostic.column = loc.column;
+            diagnostic.code_offset = loc.byte_offset;
+            diagnostic.method_tag = derived->tag;
+            result.diagnostics.push_back(std::move(diagnostic));
+        }
+    }
+}
+
+// 2026-12-19（错误代码对拍）：自定义数据类型 / 类成员递归嵌套。
+//   - 结构递归 → 错误(10017): 自定义数据类型“X”被递归嵌套定义。
+//   - 类递归/继承环 → 错误(10113): 自定义类“X”的私有成员形成数据类型
+//     定义递归嵌套。
+void check_type_recursion(const ast::Program& program,
+                          const BindOptions& options, BindResult& result) {
+    struct Node {
+        ast::Range members;  // program.vars 区间
+        bool is_class = false;
+        std::string name;
+        ast::SourceLoc loc;
+    };
+    std::vector<Node> nodes;
+    std::unordered_map<std::uint32_t, std::uint32_t> by_tag;
+    const auto add_node = [&](std::uint32_t tag, ast::Range members,
+                              bool is_class, std::string name,
+                              ast::SourceLoc loc) {
+        if (tag == 0) return;
+        if (by_tag.find(tag) != by_tag.end()) return;
+        Node node;
+        node.members = members;
+        node.is_class = is_class;
+        node.name = std::move(name);
+        node.loc = loc;
+        by_tag.emplace(tag, static_cast<std::uint32_t>(nodes.size()));
+        nodes.push_back(std::move(node));
+    };
+    for (const ast::TypeDecl& type : program.types) {
+        add_node(type.tag, type.members, false, text_of(program, type.name),
+                 type.loc);
+    }
+    std::unordered_set<std::uint32_t> imported_classes(
+        options.imported_class_tags.begin(),
+        options.imported_class_tags.end());
+    for (const ast::Assembly& assembly : program.assemblies) {
+        const std::string name = text_of(program, assembly.name);
+        if (name == kHiddenTempModuleName || is_hidden_internal_name(name)) {
+            continue;
+        }
+        if (!options.module_project &&
+            imported_classes.find(assembly.tag) != imported_classes.end()) {
+            continue;
+        }
+        if (assembly.members.count == 0) continue;
+        add_node(assembly.tag, assembly.members, true, name, assembly.loc);
+    }
+    if (nodes.empty()) return;
+
+    const std::uint32_t count = static_cast<std::uint32_t>(nodes.size());
+    std::vector<std::uint32_t> color(count, 0);  // 1=展开中 2=完成
+    std::unordered_set<std::uint32_t> reported;
+    const auto report = [&](std::uint32_t index) {
+        if (!reported.insert(index).second) return;
+        const Node& node = nodes[index];
+        BindDiagnostic diagnostic;
+        if (node.is_class) {
+            diagnostic.code = "ECL_10113";
+            diagnostic.message =
+                "错误(10113): 自定义类“" + node.name +
+                "”的私有成员形成数据类型定义递归嵌套。";
+        } else {
+            diagnostic.code = "ECL_10017";
+            diagnostic.message = "错误(10017): 自定义数据类型“" + node.name +
+                                 "”被递归嵌套定义。";
+        }
+        diagnostic.name = node.name;
+        const ast::SourceLoc& loc = node.loc;
+        diagnostic.file = loc.file_id != 0 ? text_of(program, loc.file_id)
+                                           : options.source_name;
+        diagnostic.line = loc.line;
+        diagnostic.column = loc.column;
+        diagnostic.code_offset = loc.byte_offset;
+        result.diagnostics.push_back(std::move(diagnostic));
+    };
+    std::function<void(std::uint32_t, std::uint32_t)> visit =
+        [&](std::uint32_t index, std::uint32_t depth) {
+            if (depth > 1024) return;
+            color[index] = 1;
+            const Node& node = nodes[index];
+            const std::uint64_t end =
+                static_cast<std::uint64_t>(node.members.begin) +
+                node.members.count;
+            for (std::uint32_t i = 0; i < node.members.count; ++i) {
+                const std::uint64_t at =
+                    static_cast<std::uint64_t>(node.members.begin) + i;
+                if (at >= program.vars.size()) break;
+                const ast::VarDecl& var =
+                    program.vars[static_cast<std::size_t>(at)];
+                const std::uint32_t code = var.type & ~0x20000000u;
+                const auto found = by_tag.find(code);
+                if (found == by_tag.end()) continue;
+                const std::uint32_t neighbor = found->second;
+                if (color[neighbor] == 1) {
+                    report(neighbor);
+                } else if (color[neighbor] == 0) {
+                    visit(neighbor, depth + 1);
+                }
+            }
+            (void)end;
+            color[index] = 2;
+        };
+    for (std::uint32_t i = 0; i < count; ++i) {
+        if (color[i] == 0) visit(i, 0);
+    }
+}
+
 // 追加一条诊断并按 severity 计入统计（check/exe 的声明判重共用）。
 void append_error(BindResult& result, BindDiagnostic diagnostic) {
     if (diagnostic.severity == Severity::Error) {
@@ -2978,12 +3466,16 @@ void promote_declaration_diagnostics(
         if (diagnostic.code != kTagDuplicate &&
             diagnostic.code != kDeclDuplicate &&
             diagnostic.code != kEclDuplicateMethod &&
+            diagnostic.code != kEclDuplicateParam &&
+            diagnostic.code != kEclDuplicateAssemblyVar &&
+            diagnostic.code != kEclDuplicateConst &&
             diagnostic.code != kDeclDllMethodDuplicate &&
             diagnostic.code != kEclDuplicateDll &&
             diagnostic.code != kEclDuplicateGlobal &&
             diagnostic.code != kEclDuplicateType &&
             diagnostic.code != kEclDuplicateAssembly &&
             diagnostic.code != "DECL_CYCLE" &&
+            diagnostic.code != "ECL_10113" &&
             // 窗口属性表不可读时的覆盖范围提示（warning，不阻断编译）。
             diagnostic.code != "WINDOW_PROPERTY_METADATA_UNAVAILABLE") {
             continue;
@@ -3542,6 +4034,9 @@ public:
             check_dll_component_params(program_, symbols, options_,
                                        result_.assembly_tag_aliases, result_);
             check_dll_return_types(program_, options_, result_);
+            check_startup_signature(program_, options_, result_);
+            check_class_overrides(program_, symbols, options_, result_);
+            check_type_recursion(program_, options_, result_);
             for (std::size_t i = before; i < result_.diagnostics.size(); ++i) {
                 BindDiagnostic& diagnostic = result_.diagnostics[i];
                 if (diagnostic.severity == Severity::Error) {
@@ -4539,6 +5034,9 @@ void check_returns_with_libraries(const ast::Program& program,
         check_dll_component_params(program, symbols, options,
                                    result.assembly_tag_aliases, result);
         check_dll_return_types(program, options, result);
+        check_startup_signature(program, options, result);
+        check_class_overrides(program, symbols, options, result);
+        check_type_recursion(program, options, result);
         for (std::size_t i = before; i < result.diagnostics.size(); ++i) {
             if (result.diagnostics[i].severity == Severity::Error) {
                 ++result.stats.errors;

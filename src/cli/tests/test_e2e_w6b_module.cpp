@@ -856,10 +856,10 @@ Status test_r20_check_consumer_duplicate_kept() {
             status = fail("r20_check_consumer_duplicate_kept: 本地与模块同名"
                           "常量被误报重复（check rc=" +
                           std::to_string(check.code) + "）: " + check.out);
-        } else if (check.out.find("DECL_DUPLICATE") != std::string::npos &&
+        } else if (check.out.find("ECL_10133") != std::string::npos &&
                    check.out.find("模块常量") != std::string::npos) {
             status = fail("r20_check_consumer_duplicate_kept: 本地与模块同名"
-                          "常量仍报 DECL_DUPLICATE: " + check.out);
+                          "常量仍报 ECL_10133: " + check.out);
         }
     }
     // 2) 本工程两个本地同名常量：仍报 DECL_DUPLICATE（不得放宽）。
@@ -884,10 +884,10 @@ Status test_r20_check_consumer_duplicate_kept() {
         if (check.code == 0) {
             status = fail("r20_check_consumer_duplicate_kept: 本工程本地重复"
                           "常量未报错（check rc=0）");
-        } else if (check.out.find("DECL_DUPLICATE") == std::string::npos ||
+        } else if (check.out.find("ECL_10133") == std::string::npos ||
                    check.out.find("本地重复") == std::string::npos) {
             status = fail("r20_check_consumer_duplicate_kept: 缺少本地重复 "
-                          "DECL_DUPLICATE: " + check.out);
+                          "ECL_10133: " + check.out);
         }
     }
     remove_directory_tree(directory);

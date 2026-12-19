@@ -106,6 +106,9 @@ common::Result<BindResult> bind_program(ast::Program& program,
                                result.assembly_tag_aliases, result);
     // T22d2：ECL 名称连接期拒绝非法 `.DLL命令` 返回类型（10016）。
     check_dll_return_types(program, options, result);
+    check_startup_signature(program, options, result);
+    check_class_overrides(program, symbols, options, result);
+    check_type_recursion(program, options, result);
     result.stats.errors = 0;
     for (const BindDiagnostic& diagnostic : result.diagnostics) {
         if (diagnostic.severity == Severity::Error) ++result.stats.errors;
@@ -1119,7 +1122,8 @@ bool is_module_source_fatal(std::string_view code) noexcept {
            code == "ECL_10051" || code == "ECL_10052" ||
            code == "ECL_10044" || code == "ECL_10131" ||
            code == "ECL_10129" || code == "ECL_10128" ||
-           code == "ECL_10134" ||
+           code == "ECL_10134" || code == "ECL_10133" ||
+           code == "ECL_10135" || code == "ECL_10137" ||
            // 2026-12-03：DLL 命令与子程序同名（DLL 命令等价于全局静态
            // 方法）是声明期致命错误，模块写侧同样拒绝产出 `.ec`。
            code == "DECL_DLL_METHOD_DUPLICATE";

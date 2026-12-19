@@ -5682,10 +5682,9 @@ Status test_r19_font_member_not_found() {
     }
     auto result = run_cli({"check", w13b_absolute(fixture), "--json"});
     if (result.code != 1 ||
-        result.out.find("\"not_found\": 1") == std::string::npos ||
-        result.out.find("BIND_NOT_FOUND") == std::string::npos ||
+        result.out.find("ECL_34") == std::string::npos ||
         result.out.find("字体尺寸") == std::string::npos) {
-        return fail("r19_font_bad: 期望 BIND_NOT_FOUND 字体尺寸，code=" +
+        return fail("r19_font_bad: 期望 ECL_34 字体尺寸，code=" +
                     std::to_string(result.code) + " out=" + result.out);
     }
     return {};
@@ -6856,9 +6855,8 @@ Status test_c41_module_private_const_invisible() {
     }
     const CliResult check = run_cli({"check", cons_dir, "--json"});
     if (check.code != 1 ||
-        check.out.find("BIND_NOT_FOUND") == std::string::npos ||
-        check.out.find("模块私有常量「私有常量」不可见") ==
-            std::string::npos ||
+        check.out.find("ECL_55") == std::string::npos ||
+        check.out.find("私有常量") == std::string::npos ||
         check.out.find("\"name\": \"公开常量\"") != std::string::npos) {
         remove_directory_tree(root);
         return fail("c41_modconst: check rc=" + std::to_string(check.code) +

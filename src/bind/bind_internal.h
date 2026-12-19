@@ -77,6 +77,16 @@ const char* const kEclDuplicateAssembly = "ECL_10130";
 //   参数+局部同名：ECL 仅警告同文案并继续编译；按 CLAUDE.md 验收口径第 0 条
 //                   ecxx 仍拒绝，但码值与文案沿用同一 10138 类别。
 const char* const kEclDuplicateLocal = "ECL_10138";
+// 2026-12-19（错误代码对拍）：参数与参数重名 ECL 报 10137：
+//   `错误(10137): 发现子程序参数或局部变量名称“a”与子程序另一参数重名。`
+// 参数与局部/局部与局部仍走 10138（ECL 对参数+局部只警告，ecxx 更严格）。
+const char* const kEclDuplicateParam = "ECL_10137";
+// 同一程序集内程序集变量重名 → ECL 10135：
+//   `错误(10135): 发现程序集变量名称“g”与程序集另一变量重名。`
+const char* const kEclDuplicateAssemblyVar = "ECL_10135";
+// 常量（或资源）重名 → ECL 10133：
+//   `错误(10133): 发现重复的常量或资源名称“c”。`
+const char* const kEclDuplicateConst = "ECL_10133";
 // 2026-11-27：类程序集中未标 `公开` 的方法不允许被其它程序集调用 →
 //   错误(10123): 指定方法“取值”未被公开，不能在外部被调用。
 // ECL 1.2.5.7 实测（最小工程 tmp/clsvis，类方法 取值 无 公开，另一程序集
@@ -793,27 +803,7 @@ private:
         // B101：纯模块导入的常量/类型不进入消费者重复检查（ECL 只对
         // 消费者源码判重，模块内已预编译的重复声明 rc=1 接受）。本地声明
         // 与导入同名时 ECL 本地优先、不报重复；只有**非导入条目** ≥2
-        // 时才报（本地重复仍严格）。`tag_of` 把 scope 条目映射到声明 TAG。
-        const auto report_scope_local_only = [&](const auto& scope,
-                                                 const std::string& what,
-                                                 const auto& tag_of) {
-            for (const auto& [name, entries] : scope) {
-                if (name.empty() || entries.size() < 2) continue;
-                std::size_t local_count = 0;
-                for (const auto entry : entries) {
-                    const std::uint32_t tag = tag_of(entry);
-                    if (tag != 0 &&
-                        (imported_tags.find(tag) != imported_tags.end() ||
-                         tag_in_module_record_space(tag))) {
-                        continue;
-                    }
-                    ++local_count;
-                }
-                if (local_count > 1) {
-                    add_decl_duplicate(diagnostics, options, name, what);
-                }
-            }
-        };
+        // 时才报（本地重复仍严格）。常量判重见下方 5)，口径相同。
 
         // C23-2：模块导入合成的平坦程序集及其内部成员/方法不参与用户
         // 命名空间判重（多个模块各有一份同名 `__HIDDEN_TEMP_MOD__`）。
@@ -851,21 +841,30 @@ private:
 
         // 1) 同一方法：参数 ∪ 局部变量 名字必须唯一。
         for (std::uint32_t i = 0; i < p.methods.size(); ++i) {
-            std::unordered_map<std::string, std::uint32_t> combined;
+            // first=参数个数，second=局部变量个数：参数与参数重名 ECL 报
+            // 10137；其余（局部/参数+局部）沿用 10138。
+            std::unordered_map<std::string, std::pair<std::uint32_t, std::uint32_t>>
+                combined;
             const ast::Method& method = p.methods[i];
             if (is_hidden_method(method) || is_imported_method(method)) continue;
             for (std::uint32_t j = 0; j < method.params.count; ++j) {
                 const ast::VarDecl& var = p.vars[method.params.begin + j];
                 const std::string name = text_of(p, var.name);
-                if (!name.empty()) ++combined[name];
+                if (!name.empty()) ++combined[name].first;
             }
             for (std::uint32_t j = 0; j < method.locals.count; ++j) {
                 const ast::VarDecl& var = p.vars[method.locals.begin + j];
                 const std::string name = text_of(p, var.name);
-                if (!name.empty()) ++combined[name];
+                if (!name.empty()) ++combined[name].second;
             }
-            for (const auto& [name, count] : combined) {
-                if (count > 1) {
+            for (const auto& [name, counts] : combined) {
+                if (counts.first > 1) {
+                    add_decl_duplicate(
+                        diagnostics, options, name, "同一方法的参数/局部变量",
+                        i, method.tag, kEclDuplicateParam,
+                        "错误(10137): 发现子程序参数或局部变量名称“" + name +
+                            "”与子程序另一参数重名。");
+                } else if (counts.first + counts.second > 1) {
                     add_decl_duplicate(
                         diagnostics, options, name, "同一方法的参数/局部变量",
                         i, method.tag, kEclDuplicateLocal,
@@ -921,11 +920,23 @@ private:
             bool cycle = false;
             const std::vector<std::uint32_t> chain = assembly_chain(i, cycle);
             if (cycle) {
+                // 2026-12-19 对拍实测：继承环 ECL 报
+                // `错误(10113): 自定义类“甲”的私有成员形成数据类型定义递归嵌套。`
                 BindDiagnostic diagnostic;
-                diagnostic.code = "DECL_CYCLE";
-                diagnostic.message = "程序集「" + assembly_name(i) +
-                                     "」的继承链存在环";
+                diagnostic.code = "ECL_10113";
+                diagnostic.message =
+                    "错误(10113): 自定义类“" + assembly_name(i) +
+                    "”的私有成员形成数据类型定义递归嵌套。";
+                diagnostic.name = assembly_name(i);
                 diagnostic.file = options.source_name;
+                if (i < p.assemblies.size() &&
+                    p.assemblies[i].loc.file_id != 0) {
+                    const ast::SourceLoc& loc = p.assemblies[i].loc;
+                    diagnostic.file = text_of(p, loc.file_id);
+                    diagnostic.line = loc.line;
+                    diagnostic.column = loc.column;
+                    diagnostic.code_offset = loc.byte_offset;
+                }
                 diagnostics.push_back(std::move(diagnostic));
             }
             std::unordered_map<std::string, std::uint32_t> names;
@@ -950,8 +961,15 @@ private:
                 hidden_temp_assemblies.count(p.assemblies[i].tag) != 0) {
                 continue;
             }
-            report_scope(assembly_members[i],
-                         "程序集「" + assembly_name(i) + "」的成员变量");
+            for (const auto& [name, tags] : assembly_members[i]) {
+                if (name.empty() || tags.size() <= 1) continue;
+                add_decl_duplicate(
+                    diagnostics, options, name,
+                    "程序集「" + assembly_name(i) + "」的成员变量", 0, 0,
+                    kEclDuplicateAssemblyVar,
+                    "错误(10135): 发现程序集变量名称“" + name +
+                        "”与程序集另一变量重名。");
+            }
         }
 
         // 5) 全局变量与任一程序集成员同名 → 错。
@@ -979,10 +997,29 @@ private:
             }
             report_scope(scope, "类型「" + text_of(p, type.name) + "」的成员");
         }
-        report_scope_local_only(
-            const_names, "常量", [&p](std::uint32_t index) {
-                return index < p.consts.size() ? p.consts[index].tag : 0u;
-            });
+        // 5) 常量/资源名重复：ECL 10133。
+        //    口径与 report_scope_local_only 相同：非导入条目 ≥2 才报。
+        for (const auto& [name, entries] : const_names) {
+            if (name.empty() || entries.size() < 2) continue;
+            std::size_t local_count = 0;
+            for (const std::uint32_t index : entries) {
+                const std::uint32_t tag =
+                    index < p.consts.size() ? p.consts[index].tag : 0u;
+                if (tag != 0 &&
+                    (imported_tags.find(tag) != imported_tags.end() ||
+                     tag_in_module_record_space(tag))) {
+                    continue;
+                }
+                ++local_count;
+            }
+            if (local_count > 1) {
+                add_decl_duplicate(
+                    diagnostics, options, name, "常量", 0, 0,
+                    kEclDuplicateConst,
+                    "错误(10133): 发现重复的常量或资源名称“" + name +
+                        "”。");
+            }
+        }
         // B104：模块**公开导出**的同名数据类型只有在进入消费者
         // **声明表**时才触发 ECL“正在检查重复名称”阶段失败（10129）；
         // 模块导入/跨模块同名同样致命。私有导入用合成名（`__ecmod...`），
@@ -1916,6 +1953,18 @@ void check_dll_component_params(
 // 一律校验，不按 TAG 跳过。
 void check_dll_return_types(const ast::Program& program,
                             const BindOptions& options, BindResult& result);
+
+// 2026-12-19（错误代码对拍）：
+//   - 启动子程序格式（ECL 10020）；
+//   - 继承类覆盖方法调用定义格式（ECL 10117）；
+//   - 自定义数据类型/类成员递归嵌套（ECL 10017 / 10113）。
+void check_startup_signature(const ast::Program& program,
+                             const BindOptions& options, BindResult& result);
+void check_class_overrides(const ast::Program& program,
+                           const Symbols& symbols, const BindOptions& options,
+                           BindResult& result);
+void check_type_recursion(const ast::Program& program,
+                          const BindOptions& options, BindResult& result);
 
 void promote_declaration_diagnostics(
     std::vector<BindDiagnostic>& diagnostics, BindResult& result);
