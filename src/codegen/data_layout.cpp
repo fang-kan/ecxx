@@ -707,12 +707,12 @@ common::Result<SupportTypeCache> load_support_types(
                     }
                 }
             }
-            // krnln 字体（0x00010004）允许文本元素默认值（FontName 的
-            // "宋体"），只合成布局、不复制支持库内部默认文本指针；其它
-            // 类型维持原有“含文本默认值则阶段 1 不支持”的判定。
+            // 元素型对象的文本元素非空默认值（krnln 字体 FontName "宋体"、
+            // iext2 字符格式 字体名称 "宋体"）由 emit_struct_defaults 在构造
+            // 时复制为独立堆块、析构随文本字段 MFree（ECL 1.2.5.7 实测
+            // 两库一致）；对所有元素型类型统一启用，不再按具体类型码特判。
             auto synthesized = synthesize_element_struct(
-                entry.library->short_name, *entry.type,
-                code == 0x00010004u);
+                entry.library->short_name, *entry.type, true);
             if (!synthesized.ok()) {
                 if (code_high == 1u) {
                     // krnln 合成失败时保持旧行为（4B 标量兜底），避免阻断

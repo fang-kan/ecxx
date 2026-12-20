@@ -1728,9 +1728,11 @@ void apply_boxed_object_return(CommandReturn& returns,
 }
 
 // W22a2 动态库命令实参白名单：只放行与静态路径共用同一 12B MDATA 编组
-// 的标量/文本/字节集/通用型/语句型/本库类型。B26 日期时间型
+// 的标量/文本/字节集/通用型/语句型/长整数/本库类型。B26 日期时间型
 // （0x80000003）由下方 `declared == kDtDate && type == Double` 写成
-// 8B double 槽并回填 dt，动态路径只需在此放行；数组/引用/结构/函数
+// 8B double 槽并回填 dt；长整数型（0x80000401）复用同一 Long 8B 槽
+// （ECL 动态 rocket_support `原子计数.创建/加上并取` 实测与 ecxx 输出
+// `真|10000000000` 一致）。动态路径只需在此放行；数组/引用/结构/函数
 // 指针等未验证类型仍明确报未实现，不猜测 ABI。
 bool dynamic_argument_type_supported(std::uint32_t declared_type) {
     const bool own_library_type =
@@ -1740,7 +1742,7 @@ bool dynamic_argument_type_supported(std::uint32_t declared_type) {
            declared_type == kDtFloat || declared_type == kDtText ||
            declared_type == kDtBin || declared_type == kDtAll ||
            declared_type == kDtStatement || declared_type == kDtDate ||
-           own_library_type;
+           declared_type == kDtInt64 || own_library_type;
 }
 
 // 静态命令符号缓存键：模块私有库的 ref.lib 都是 0xFFFF 哨兵，必须把
@@ -1977,6 +1979,34 @@ SupportObjectKind support_object_kind(Context& ctx, std::uint32_t type_code) {
     }
     ctx.support_kind_cache.emplace(type_code, kind);
     return kind;
+}
+
+// 第三方/模块库「盒式对象」（LDT_NONE，无元素/非枚举/非组件；如 e2ee
+// `存取键值表`/`存取列表`、rocket_support JSON 对象）：脚本侧 4B 不透明
+// 指针槽。ECL 把它传给 `通用型`/`取对象类型`/`取运行时数据类型` 时按
+// 实际库类型码编组 MDATA（dt=(lib+1)<<16|type_index+1，hi=0），不能按
+// 普通整数 0x80000301 传（否则取对象类型为空、取运行时数据类型错为 -2147482879）。
+bool is_boxed_support_object(Context& ctx, std::uint32_t type_code) {
+    const std::uint32_t code = type_code & ~0x20000000u;
+    if (!plausible_library_type_code(code)) return false;
+    const std::uint32_t high = (code >> 16) & 0xFFFFu;
+    const bool third_party = (high >= 2u && high <= 0x100u) ||
+                             (high >= kModuleLibTypeBase && high < 0x8000u);
+    if (!third_party) return false;
+    const std::uint32_t low = code & 0xFFFFu;
+    if (low == 0) return false;
+    const std::string short_name = type_code_library_short_name(ctx, code);
+    if (short_name.empty()) return false;
+    auto loaded = static_library_metadata(ctx, short_name);
+    if (!loaded.ok()) return false;
+    const libmeta::LibraryInfo& library = *loaded.value();
+    const std::uint32_t type_index = low - 1u;
+    if (type_index >= library.types.size()) return false;
+    const libmeta::DataTypeInfo& type = library.types[type_index];
+    if ((type.state & (1u << 22)) != 0) return false;  // 枚举
+    if ((type.state & 0x40u) != 0) return false;       // 组件
+    if (type.element_count > 0 || !type.elements.empty()) return false;
+    return true;
 }
 
 // 组件型支持库对象（LDT_WIN_UNIT，state bit6）的 8B {obj,unit} 值语义判定。
@@ -2824,8 +2854,12 @@ common::Status emit_library_call(Context& ctx, const ast::Ref& ref, const ast::R
         if (auto actual = expression_type_code(ctx, id, 0); actual.ok()) {
             const SupportObjectKind object_kind =
                 support_object_kind(ctx, actual.value());
+            const bool boxed_object =
+                object_kind == SupportObjectKind::None &&
+                is_boxed_support_object(ctx, actual.value());
             if (object_kind == SupportObjectKind::Element ||
-                object_kind == SupportObjectKind::Component) {
+                object_kind == SupportObjectKind::Component ||
+                boxed_object) {
                 const std::uint32_t actual_code = actual.value();
                 const bool declared_ok =
                     declared == 0 || declared == kDtAll ||
@@ -2839,6 +2873,24 @@ common::Status emit_library_call(Context& ctx, const ast::Ref& ref, const ast::R
                         " 个参数类型不匹配（声明 " +
                         std::to_string(declared) + "，实参 " +
                         std::to_string(actual_code) + "）");
+                }
+                // 取对象类型（Notify 1002）靠 typeinfos 查类型名；结构/类
+                // 成员或库返回的库类型不一定在顶层变量类型里登记过，这里
+                // 按实际库类型码补登记（ECL 静态产物含该名字）。
+                if (command.eg_name == "GetObjectType") {
+                    ctx.shared->note_used_type(actual_code);
+                }
+                if (boxed_object) {
+                    // 盒式对象：{lo=4B 对象块指针, hi=0, dt=实际库类型码}。
+                    if (auto status = emit_expr(ctx, id, 0); !status.ok()) {
+                        return status;
+                    }
+                    ctx.emitter.mov_mem_r32(mem(Reg::esp, slot), Reg::eax);
+                    ctx.emitter.mov_mem_imm32(mem(Reg::esp, slot + 4), 0);
+                    ctx.emitter.mov_mem_imm32(
+                        mem(Reg::esp, slot + 8),
+                        runtime_type_code(ctx, actual_code));
+                    continue;
                 }
                 if (object_kind == SupportObjectKind::Element) {
                     if (auto status = emit_expr(ctx, id, 0); !status.ok()) {

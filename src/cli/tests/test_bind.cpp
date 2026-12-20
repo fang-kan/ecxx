@@ -6136,6 +6136,364 @@ Status test_bind16_method_local_first() {
     return {};
 }
 
+// 2026-12-20：第三方支持库成员命令/参数/类型码回归（ECL 1.2.5.7 实测）。
+namespace {
+std::string lib_test_config(std::string_view name, std::string_view libs) {
+    return std::string("{\n  \"程序类型\": 1,\n  \"名称\": \"") +
+           std::string(name) +
+           "\",\n  \"版本\": {\"主版本\": 0, \"次版本\": 1},\n  \"支持库\": " +
+           std::string(libs) + ",\n  \"模块\": []\n}\n";
+}
+
+Status bind_lib_text(std::string_view name, std::string_view libs,
+                     std::string_view code, bind::BindResult& result) {
+    std::string directory;
+    if (auto status = w10b_make_project(
+            {{"配置.config.json", lib_test_config(name, libs)},
+             {"代码/main.static.e.txt", std::string(code)}},
+            directory);
+        !status.ok()) {
+        return status;
+    }
+    text::ParseTxtProject project;
+    double bind_ms = 0.0;
+    auto status = w10b_parse_and_bind(directory, project, result, bind_ms);
+    remove_directory_tree(directory);
+    return status;
+}
+
+bool lib_has_error(const bind::BindResult& result, std::string_view code,
+                   std::string_view message_contains = {}) {
+    for (const bind::BindDiagnostic& diagnostic : result.diagnostics) {
+        if (diagnostic.severity == bind::Severity::Error &&
+            diagnostic.code == code &&
+            (message_contains.empty() ||
+             diagnostic.message.find(message_contains) !=
+                 std::string::npos)) {
+            return true;
+        }
+    }
+    return false;
+}
+}  // namespace
+
+Status test_lib_thirdparty_member_errors() {
+    if (!libmeta::load_library("RegEx").ok()) return {};
+    struct Case {
+        const char* name;
+        const char* code;
+        const char* code_text;
+        std::string_view diag_code;
+        const char* message;
+    };
+    const Case cases[] = {
+        {"lib_cross_member", "[\"krnln\", \"RegEx\"]",
+         ".版本 2\n.支持库 krnln\n.支持库 RegEx\n.程序集 main\n"
+         ".子程序 _启动子程序, 整数型\n.局部变量 re, 正则表达式\n"
+         "    re.取匹配文本 (“a”, 1)\n    返回 (0)\n",
+         "ECL_36", "错误(36): 找不到指定的对象成员命令名称“取匹配文本”。"},
+        {"lib_hidden_ctor", "[\"krnln\", \"RegEx\"]",
+         ".版本 2\n.支持库 krnln\n.支持库 RegEx\n.程序集 main\n"
+         ".子程序 _启动子程序, 整数型\n.局部变量 re, 正则表达式\n"
+         "    re.构造函数 ()\n    返回 (0)\n",
+         "ECL_36", "错误(36): 找不到指定的对象成员命令名称“构造函数”。"},
+        {"lib_array_receiver", "[\"krnln\", \"RegEx\"]",
+         ".版本 2\n.支持库 krnln\n.支持库 RegEx\n.程序集 main\n"
+         ".子程序 _启动子程序, 整数型\n"
+         ".局部变量 arr, 文本型, , \"2\"\n"
+         "    arr.取匹配文本 (“a”, 1)\n    返回 (0)\n",
+         "ECL_10091", "错误(10091): 调用对象为数组或者数据类型错误。"},
+    };
+    for (const Case& item : cases) {
+        bind::BindResult result;
+        if (auto status = bind_lib_text(item.name, item.code, item.code_text,
+                                        result);
+            !status.ok()) {
+            return status;
+        }
+        if (result.stats.errors != 1 ||
+            !lib_has_error(result, item.diag_code, item.message)) {
+            return fail(std::string(item.name) + ": errors=" +
+                        std::to_string(result.stats.errors) + " detail=" +
+                        c26_detail(result));
+        }
+    }
+    return {};
+}
+
+Status test_lib_thirdparty_receive_var() {
+    if (!libmeta::load_library("CnCalendar").ok()) return {};
+    const char* prefix =
+        ".版本 2\n.支持库 krnln\n.支持库 CnCalendar\n.程序集 main\n"
+        ".子程序 _启动子程序, 整数型\n"
+        ".局部变量 s, 文本型\n.局部变量 n, 整数型\n"
+        ".局部变量 t, 文本型\n.局部变量 arr, 整数型, , \"2\"\n";
+    // 字面量/数组变量 → 10049；文本变量 → 10052；整数变量合法。
+    {
+        bind::BindResult result;
+        const std::string code = std::string(prefix) +
+            "    s ＝ 取年属相 (2020, 0)\n    返回 (0)\n";
+        if (auto status = bind_lib_text("lib_recv_lit", "[\"krnln\", \"CnCalendar\"]",
+                                        code, result);
+            !status.ok()) {
+            return status;
+        }
+        if (result.stats.errors != 1 ||
+            !lib_has_error(
+                result, "ECL_10049",
+                "错误(10049): “取年属相”库命令的参数“属相序号”需要直接提供"
+                "非数组变量。")) {
+            return fail("lib_recv_lit: " + c26_detail(result));
+        }
+    }
+    {
+        bind::BindResult result;
+        const std::string code = std::string(prefix) +
+            "    s ＝ 取年属相 (2020, arr)\n    返回 (0)\n";
+        if (auto status = bind_lib_text("lib_recv_arr", "[\"krnln\", \"CnCalendar\"]",
+                                        code, result);
+            !status.ok()) {
+            return status;
+        }
+        if (result.stats.errors != 1 ||
+            !lib_has_error(
+                result, "ECL_10049",
+                "“取年属相”库命令的参数“属相序号”需要直接提供非数组变量。")) {
+            return fail("lib_recv_arr: " + c26_detail(result));
+        }
+    }
+    {
+        bind::BindResult result;
+        const std::string code = std::string(prefix) +
+            "    s ＝ 取年属相 (2020, t)\n    返回 (0)\n";
+        if (auto status = bind_lib_text("lib_recv_text", "[\"krnln\", \"CnCalendar\"]",
+                                        code, result);
+            !status.ok()) {
+            return status;
+        }
+        if (result.stats.errors != 1 ||
+            !lib_has_error(
+                result, "ECL_10052",
+                "错误(10052): 为“取年属相”库命令参数“属相序号”所提供变量"
+                "的数据类型错误。")) {
+            return fail("lib_recv_text: " + c26_detail(result));
+        }
+    }
+    {
+        bind::BindResult result;
+        const std::string code = std::string(prefix) +
+            "    s ＝ 取年属相 (2020, n)\n    返回 (0)\n";
+        if (auto status = bind_lib_text("lib_recv_int", "[\"krnln\", \"CnCalendar\"]",
+                                        code, result);
+            !status.ok()) {
+            return status;
+        }
+        if (result.stats.errors != 0) {
+            return fail("lib_recv_int: " + c26_detail(result));
+        }
+    }
+    return {};
+}
+
+Status test_lib_thirdparty_type_codes() {
+    // 1) 库内类型表 1 基下标形参（eCalc 复数运算 / EDataStructure 节点）。
+    if (libmeta::load_library("eCalc").ok()) {
+        bind::BindResult result;
+        const char* code =
+            ".版本 2\n.支持库 krnln\n.支持库 eCalc\n.程序集 main\n"
+            ".子程序 _启动子程序, 整数型\n.局部变量 z, 复数运算\n"
+            "    z.复数相加 (1, 2)\n    返回 (0)\n";
+        if (auto status = bind_lib_text("lib_own_eCalc", "[\"krnln\", \"eCalc\"]",
+                                        code, result);
+            !status.ok()) {
+            return status;
+        }
+        if (result.count("ECL_10044") == 0 ||
+            !lib_has_error(result, "ECL_10044",
+                           "不能将“整数型”数据转换到“复数运算”数据。")) {
+            return fail("lib_own_eCalc: " + c26_detail(result));
+        }
+    }
+    if (libmeta::load_library("EDataStructure").ok()) {
+        bind::BindResult result;
+        const char* code =
+            ".版本 2\n.支持库 krnln\n.支持库 EDataStructure\n.程序集 main\n"
+            ".子程序 _启动子程序, 整数型\n.局部变量 l, 链表\n"
+            ".局部变量 b, 逻辑型\n    b ＝ l.加入节点 (1, 1)\n    返回 (0)\n";
+        if (auto status = bind_lib_text(
+                "lib_own_eds", "[\"krnln\", \"EDataStructure\"]", code, result);
+            !status.ok()) {
+            return status;
+        }
+        if (result.count("ECL_10044") == 0 ||
+            !lib_has_error(result, "ECL_10044",
+                           "不能将“整数型”数据转换到“节点”数据。")) {
+            return fail("lib_own_eds: " + c26_detail(result));
+        }
+    }
+    // 2) 第三方库裸返回类型映射（e2ee 存取键值表 / RegEx 搜索结果数组）。
+    if (libmeta::load_library("e2ee").ok()) {
+        bind::BindResult result;
+        const char* code =
+            ".版本 2\n.支持库 krnln\n.支持库 e2ee\n.程序集 main\n"
+            ".子程序 _启动子程序, 整数型\n.局部变量 i, 整数型\n"
+            "    i ＝ 创建键值表 (“a”, 1)\n    返回 (0)\n";
+        if (auto status = bind_lib_text("lib_ret_boxed", "[\"krnln\", \"e2ee\"]",
+                                        code, result);
+            !status.ok()) {
+            return status;
+        }
+        if (result.count("ECL_10044") == 0 ||
+            !lib_has_error(result, "ECL_10044",
+                           "不能将“存取键值表”数据转换到“整数型”数据。")) {
+            return fail("lib_ret_boxed: " + c26_detail(result));
+        }
+        bind::BindResult ok_result;
+        const char* ok_code =
+            ".版本 2\n.支持库 krnln\n.支持库 e2ee\n.程序集 main\n"
+            ".子程序 _启动子程序, 整数型\n.局部变量 m, 存取键值表\n"
+            "    m ＝ 创建键值表 (“a”, 1)\n    返回 (0)\n";
+        if (auto status = bind_lib_text("lib_ret_boxed_ok",
+                                        "[\"krnln\", \"e2ee\"]", ok_code,
+                                        ok_result);
+            !status.ok()) {
+            return status;
+        }
+        if (ok_result.stats.errors != 0) {
+            return fail("lib_ret_boxed_ok: " + c26_detail(ok_result));
+        }
+    }
+    if (libmeta::load_library("RegEx").ok()) {
+        bind::BindResult result;
+        const char* code =
+            ".版本 2\n.支持库 krnln\n.支持库 RegEx\n.程序集 main\n"
+            ".子程序 _启动子程序, 整数型\n.局部变量 re, 正则表达式\n"
+            ".局部变量 r, 搜索结果\n"
+            "    re.创建 (“x”, 真)\n    r ＝ re.搜索全部 (“xxx”)\n    返回 (0)\n";
+        if (auto status = bind_lib_text("lib_ret_arr", "[\"krnln\", \"RegEx\"]",
+                                        code, result);
+            !status.ok()) {
+            return status;
+        }
+        if (result.count("ECL_10044") == 0 ||
+            !lib_has_error(result, "ECL_10044",
+                           "不能将“搜索结果 数组”数据转换到“搜索结果”数据。")) {
+            return fail("lib_ret_arr: " + c26_detail(result));
+        }
+    }
+    return {};
+}
+
+Status test_lib_thirdparty_os_and_hidden() {
+    if (!libmeta::load_library("e2ee").ok()) return {};
+    {
+        bind::BindResult result;
+        const char* code =
+            ".版本 2\n.支持库 krnln\n.支持库 e2ee\n.程序集 main\n"
+            ".子程序 _启动子程序, 整数型\n.局部变量 m, 存取键值表\n"
+            "    m.创建对象 ()\n    返回 (0)\n";
+        if (auto status = bind_lib_text("lib_os_ctor", "[\"krnln\", \"e2ee\"]",
+                                        code, result);
+            !status.ok()) {
+            return status;
+        }
+        if (result.stats.errors != 1 ||
+            !lib_has_error(
+                result, "ECL_10101",
+                "支持库中“创建对象”命令或方法不支持在现行目的操作系统平台"
+                "下使用。")) {
+            return fail("lib_os_ctor: " + c26_detail(result));
+        }
+    }
+    if (libmeta::load_library("eCalc").ok()) {
+        bind::BindResult result;
+        const char* code =
+            ".版本 2\n.支持库 krnln\n.支持库 eCalc\n.程序集 main\n"
+            ".子程序 _启动子程序, 整数型\n.局部变量 z, 复数运算\n"
+            "    z.复矩阵相乘 (z, z)\n    返回 (0)\n";
+        if (auto status = bind_lib_text("lib_hidden_cmd", "[\"krnln\", \"eCalc\"]",
+                                        code, result);
+            !status.ok()) {
+            return status;
+        }
+        if (result.stats.errors != 1 ||
+            !lib_has_error(result, "ECL_36",
+                           "错误(36): 找不到指定的对象成员命令名称“复矩阵相乘”。")) {
+            return fail("lib_hidden_cmd: " + c26_detail(result));
+        }
+    }
+    return {};
+}
+
+// 端到端：盒式对象作为通用型实参的 dt（取对象类型/取运行时数据类型）、
+// 静态/动态 typeinfos、iext2 字符格式文本默认值（“宋体”/9）。
+Status test_lib_thirdparty_runtime_abi() {
+    if (!libmeta::load_library("eDB").ok() ||
+        !libmeta::load_library("RegEx").ok() ||
+        !libmeta::load_library("e2ee").ok() ||
+        !libmeta::load_library("iext2").ok()) {
+        return {};
+    }
+    const std::string project = w13b_make_directory();
+    if (project.empty()) return fail("lib_runtime_abi: 临时目录失败");
+    const char* code =
+        ".版本 2\n.支持库 krnln\n.支持库 eDB\n.支持库 RegEx\n"
+        ".支持库 e2ee\n.支持库 iext2\n.程序集 main\n"
+        ".子程序 _启动子程序, 整数型\n"
+        ".局部变量 c, 数据库连接\n.局部变量 re, 正则表达式\n"
+        ".局部变量 m, 存取键值表\n.局部变量 f, 字符格式\n"
+        "    m ＝ 创建键值表 (“a”, 1)\n"
+        "    标准输出 (, “A|” ＋ 到文本 (取文本长度 (取对象类型 (c))) ＋ “|” ＋ "
+        "到文本 (取文本长度 (取对象类型 (re))) ＋ “|” ＋ "
+        "到文本 (取文本长度 (取对象类型 (m))) ＋ 字符 (10))\n"
+        "    标准输出 (, “B|” ＋ 到文本 (取运行时数据类型 (c)) ＋ “|” ＋ "
+        "到文本 (取运行时数据类型 (re)) ＋ “|” ＋ "
+        "到文本 (取运行时数据类型 (m)) ＋ 字符 (10))\n"
+        "    标准输出 (, “C|” ＋ 到文本 (取文本长度 (f.字体名称)) ＋ “|” ＋ "
+        "到文本 (f.字体大小) ＋ 字符 (10))\n"
+        "    返回 (0)\n";
+    const auto files = std::vector<std::pair<std::string, std::string>>{
+        {"配置.config.json",
+         lib_test_config("lib_runtime_abi",
+                         "[\"krnln\", \"eDB\", \"RegEx\", \"e2ee\", \"iext2\"]")},
+        {"代码/main.static.e.txt", code}};
+    if (auto status = w13b_write_project(project, files); !status.ok()) {
+        remove_directory_tree(project);
+        return status;
+    }
+    const std::string expected =
+        "A|10|10|10\r\nB|131073|196609|262148\r\nC|4|9\r\n";
+    for (const char* mode : {"--dynamic", "--static"}) {
+        const std::string exe_path =
+            common::path_join(project, std::string("run") + mode + ".exe");
+        const CliResult built =
+            run_cli({"exe", mode, project, exe_path});
+        if (built.code != 0 || !exe_build_ok(built.out)) {
+            remove_directory_tree(project);
+            return fail(std::string("lib_runtime_abi ") + mode +
+                        ": exe failed code=" + std::to_string(built.code) +
+                        " out=" + built.out + " err=" + built.err);
+        }
+        int exit_code = -1;
+        std::string stdout_bytes;
+        if (auto status =
+                run_executable_capture(exe_path, exit_code, stdout_bytes);
+            !status.ok()) {
+            remove_directory_tree(project);
+            return status;
+        }
+        if (exit_code != 0 || stdout_bytes != expected) {
+            remove_directory_tree(project);
+            return fail(std::string("lib_runtime_abi ") + mode +
+                        ": exit=" + std::to_string(exit_code) + " stdout=" +
+                        w18_escape(stdout_bytes) + " expected=" +
+                        w18_escape(expected));
+        }
+    }
+    remove_directory_tree(project);
+    return {};
+}
+
 constexpr TestCase kW10BTests[] = {
     {"probes", TestGroup::kEmit, &test_w10b_probes, true},
     {"unresolved", TestGroup::kEmit, &test_w10b_unresolved},
@@ -6249,6 +6607,17 @@ constexpr TestCase kW10BTests[] = {
     // 模块窗口条目事件链（创建完毕在链头第三字段/next 链，而非第二字段）。
     {"module_entry_event_chain", TestGroup::kEmit,
      &test_module_entry_event_chain},
+    // 2026-12-20：第三方库成员命令/接收变量/库内类型/OS 位/盒式通用型 ABI。
+    {"lib_thirdparty_member_errors", TestGroup::kEmit,
+     &test_lib_thirdparty_member_errors},
+    {"lib_thirdparty_receive_var", TestGroup::kEmit,
+     &test_lib_thirdparty_receive_var},
+    {"lib_thirdparty_type_codes", TestGroup::kEmit,
+     &test_lib_thirdparty_type_codes},
+    {"lib_thirdparty_os_hidden", TestGroup::kEmit,
+     &test_lib_thirdparty_os_and_hidden},
+    {"lib_thirdparty_runtime_abi", TestGroup::kEmit,
+     &test_lib_thirdparty_runtime_abi},
 };
 
 // C9-5：通用型局部赋值 → ECL 10051（tmp/r9-generic/p8-generic-local）。
@@ -12582,15 +12951,17 @@ Status test_b101_textcode_control_menu_errors() {
                                           : found->message));
         }
     }
-    // 成员命令参数过多：ECL 错误(39)。
+    // 成员命令参数过多：ECL 1.2.5.7 实测（真实窗口列表框/第三方成员命令）
+    // 统一报 10045，与普通库命令相同（旧 ECL_39 口径已证伪）。
     {
         const bind::BindResult result =
             b101_window_text_full_check("列表框1.加入项目 (“a”, 1, 2)");
-        const bind::BindDiagnostic* found = b101_find_diag(result, "ECL_39");
+        const bind::BindDiagnostic* found =
+            b101_find_diag(result, "ECL_10045");
         if (found == nullptr ||
             found->message !=
-                "错误(39): 为某支持库命令提供了过多的参数。") {
-            return fail("b101_tcw_args: 多参期望 39，实际 " +
+                "错误(10045): 调用库命令“加入项目”时传递了过多的参数。") {
+            return fail("b101_tcw_args: 多参期望 10045，实际 " +
                         b101_diag_codes(result));
         }
     }

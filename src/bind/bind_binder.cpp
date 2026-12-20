@@ -125,7 +125,10 @@ public:
         apply_chain_promotions();
         trim_excess_empty_args();
         // Core 运算符/跳出/到循环尾引用是固定核心 TAG，视为已绑定。
+        // 已显式诊断（ECL_36/10091）的预绑定命令引用保持未绑定，避免
+        // CallChecker 再按错误目标（跨类型同名 Core 命令）追加参数诊断。
         for (ast::Ref& ref : program_.arena.refs) {
+            if (suppressed_refs_.count(&ref) != 0) continue;
             if (ref.bound == 0 && ref.kind == ast::RefKind::Core) {
                 ref.bound = 1;
             }
@@ -160,6 +163,7 @@ public:
         trim_excess_empty_args();
         for (std::size_t i = 0; i < program_.arena.refs.size(); ++i) {
             ast::Ref& ref = program_.arena.refs[i];
+            if (suppressed_refs_.count(&ref) != 0) continue;
             if (ref.bound != 0 || ref.kind != ast::RefKind::Core) continue;
             if (restrict_refs_ &&
                 (i + 1 < static_cast<std::size_t>(min_ref_id_) ||
@@ -177,6 +181,9 @@ private:
     BindResult& result_;
     std::uint32_t current_method_index_ = 0;
     std::vector<std::uint8_t> processed_refs_;
+    // 已由成员查找显式报错（ECL_36/10091）且不绑定的引用：跳过 Core
+    // 自动绑定的兜底，避免下游按错误目标追加诊断。
+    std::unordered_set<const ast::Ref*> suppressed_refs_;
     // B101：TextCode 展开的窄口径绑定。只处理 ref_id >= min_ref_id_。
     bool restrict_refs_ = false;
     std::uint32_t min_ref_id_ = 0;
@@ -2165,20 +2172,21 @@ private:
         for (const std::uint32_t command_index : type->cmd_indices) {
             const LibCommand* command = symbols_.command(lib, command_index);
             if (command == nullptr) continue;
-            // T22p：CT_IS_OBJ_COPY_CMD（CMD_INFO.state bit7）是编译器克隆/
-            // 整体赋值内部使用的复制命令，不是可按名调用的成员命令。ECL
-            // 实测 `v.复制 (v2)`（krnln #608，state=0x8084）报
-            // `错误(36): 找不到指定的对象成员命令名称“复制”。`；同一变体型
-            // 的 `v.清除 ()`（bit8）/`v.取类型 ()` 正常。因此按名解析时
-            // 跳过 bit7 命令，由调用处以 ECL_36 诊断。
-            if ((command->state & 0x80u) != 0) continue;
+            // T22p：CT_IS_HIDED（CMD_INFO.state bit2）命令不可按名调用。
+            // ECL 实测 `v.复制 (v2)`（krnln #608，state=0x8084 含 bit2）、
+            // eCalc `复矩阵相乘` 0xc004、RegEx `构造函数` 0xe204 均报
+            // `错误(36): 找不到指定的对象成员命令名称“X”。`；bit7/bit8/
+            // bit9 单用（e2ee `克隆对象` 0x80 等）不隐藏（ECL 10101/可调用）。
+            if ((command->state & kHiddenMemberCommandStateMask) != 0) {
+                continue;
+            }
             if (command->name != name && command->eg_name != name) continue;
             candidates.push_back(lib_command_candidate(*command));
         }
     }
 
-    // T22p：接收者类型上是否存在与 `name` 同名、但被 CT_IS_OBJ_COPY_CMD
-    // （state bit7）隐藏的复制命令。命中时回填其支持库/命令序号，供调用方
+    // T22p：接收者类型上是否存在与 `name` 同名、但被 CT_IS_HIDED
+    // （state bit2）隐藏的成员命令。命中时回填其支持库/命令序号，供调用方
     // 显式绑定；真正的 ECL 36 诊断由 CallChecker（bind_check）统一发出
     // （check/exe 阶段），避免 t2e/e2t 容错路径误报。
     bool library_hidden_copy_command(std::uint32_t type_code,
@@ -2193,7 +2201,9 @@ private:
         for (const std::uint32_t command_index : type->cmd_indices) {
             const LibCommand* command = symbols_.command(lib, command_index);
             if (command == nullptr) continue;
-            if ((command->state & 0x80u) == 0) continue;
+            if ((command->state & kHiddenMemberCommandStateMask) == 0) {
+                continue;
+            }
             if (command->name != name && command->eg_name != name) continue;
             lib_out = command->lib;
             tag_out = command->index;
@@ -2212,10 +2222,24 @@ private:
     bool collect_common_window_command(const TypeInfo& type,
                                        const std::string& name,
                                        std::vector<Candidate>& candidates) const {
-        const bool window_unit = type.description == "控件";
+        bool window_unit = type.description == "控件";
+        if (!window_unit) {
+            // 类型化的支持库组件变量（`局部变量 ed, 编辑框` / eDB
+            // `数据库连接` / eGrid `高级表格`）也是 LDT_WIN_UNIT；ECL
+            // 让它们回退 krnln 窗口单元公共命令（ed.获取焦点()/
+            // c.取窗口句柄() ECL 1.2.5.7 实测接受）。
+            std::uint16_t lib = 0;
+            const LibType* located = nullptr;
+            if (library_type_locate(symbols_, type.code, lib, located) &&
+                located != nullptr && located->meta != nullptr &&
+                (located->meta->state & 0x40u) != 0) {
+                window_unit = true;
+            }
+        }
         const bool window_self =
             type.description == "窗口对象" &&
-            (type.code >> 24) == 0x06u;
+            ((type.code >> 24) == 0x06u ||
+             (type.code >> 24) == 0x52u);
         if (!window_unit && !window_self) return false;
         if ((type.code & ~0x20000000u) == kMenuUnitTypeCode) return false;
         collect_library_type_members(kWindowUnitTypeCode, name, candidates);
@@ -2420,8 +2444,104 @@ private:
         }
     }
 
+    // 成员调用的接收者表达式本身是数组变量/数组返回（`arr.方法()`）：
+    // ECL 1.2.5.7 统一报 `错误(10091): 调用对象为数组或者数据类型错误。`
+    // （文本数组、类数组、组件数组、EDB 记录集数组均实测同一码）。
+    bool receiver_is_array_value(ast::ExprId id,
+                                 std::uint32_t method_index) const {
+        if (id == 0) return false;
+        const ast::Expr* expr = ast::expr_at(program_, id);
+        if (expr == nullptr) return false;
+        if (expr->kind == ast::ExprKind::Array) return true;
+        if (expr->kind == ast::ExprKind::RefExpr ||
+            expr->kind == ast::ExprKind::Member) {
+            const ast::Ref* ref = ast::ref_at(program_, expr->ref);
+            if (ref == nullptr) return false;
+            const std::uint32_t var_index =
+                symbols_.var_index_for_tag(ref->tag, method_index);
+            if (var_index != UINT32_MAX && var_index < program_.vars.size()) {
+                const ast::VarDecl& decl = program_.vars[var_index];
+                if (decl.dims > 0 || (decl.flags & 8u) != 0 ||
+                    (decl.type & 0x20000000u) != 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (expr->kind == ast::ExprKind::CallExpr) {
+            const ast::Ref* ref = ast::ref_at(program_, expr->ref);
+            if (ref == nullptr) return false;
+            if (ref->kind == ast::RefKind::Method) {
+                const auto found = symbols_.method_by_tag.find(ref->tag);
+                if (found != symbols_.method_by_tag.end() &&
+                    found->second < program_.methods.size()) {
+                    return (program_.methods[found->second].ret_type &
+                            0x20000000u) != 0;
+                }
+            } else if (ref->kind == ast::RefKind::Lib ||
+                       ref->kind == ast::RefKind::Core) {
+                const LibCommand* command =
+                    symbols_.command(ref->lib, ref->tag);
+                if (command != nullptr &&
+                    ((command->state & 0x40u) != 0 ||
+                     (command->ret_type & 0x20000000u) != 0)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void report_array_member_call(ast::Ref& ref, std::uint32_t method_index,
+                                  std::uint32_t offset) {
+        suppressed_refs_.insert(&ref);
+        BindDiagnostic diagnostic =
+            make_diagnostic("ECL_10091", ref, method_index, offset);
+        diagnostic.message = "错误(10091): 调用对象为数组或者数据类型错误。";
+        add_error(std::move(diagnostic));
+    }
+
+    // 成员命令带非 0 CMD_INFO.state 但未声明任何 OS 兼容位（bit15 Win /
+    // bit14 Linux / bit13 Unix；如 e2ee `创建对象` 0x200、`析构对象` 0x100、
+    // `克隆对象` 0x80）：ECL 1.2.5.7 报 10101。在绑定期报告并留空引用，
+    // 避免后续调用/返回检查再按错误签名追加 10066/10048。
+    bool report_unsupported_member_command(ast::Ref& ref, std::uint16_t lib,
+                                           std::uint32_t tag,
+                                           std::uint32_t method_index,
+                                           std::uint32_t offset) {
+        const LibCommand* command = symbols_.command(lib, tag);
+        if (command == nullptr || !command->member ||
+            command->state == 0 ||
+            (command->state & 0x380u) == 0 ||
+            (command->state & 0xE000u) != 0) {
+            return false;
+        }
+        std::string library_name = "支持库";
+        if (lib < symbols_.lib_infos.size() &&
+            symbols_.lib_infos[lib] != nullptr) {
+            const libmeta::LibraryInfo& info = *symbols_.lib_infos[lib];
+            if (!info.name.empty()) library_name = info.name;
+            else if (!info.short_name.empty()) {
+                library_name = info.short_name;
+            }
+        }
+        suppressed_refs_.insert(&ref);
+        BindDiagnostic diagnostic =
+            make_diagnostic("ECL_10101", ref, method_index, offset);
+        diagnostic.message =
+            "错误(10101): “" + library_name + "”支持库中“" +
+            command->name +
+            "”命令或方法不支持在现行目的操作系统平台下使用。";
+        add_error(std::move(diagnostic));
+        return true;
+    }
+
     void resolve_member_call(ast::Ref& ref, std::uint32_t method_index,
                              std::uint32_t offset, ast::ExprId receiver) {
+        if (receiver_is_array_value(receiver, method_index)) {
+            report_array_member_call(ref, method_index, offset);
+            return;
+        }
         const std::string name = ref_name(ref);
         // C41-1b：`接收者.短名:<序号>()`（e2t 对成员命令的回退文本）。
         // 序号已是最终成员命令，只校验命令存在且 is_member；接收者仍作为
@@ -2487,6 +2607,13 @@ private:
                 bind_ref(ref, method_index, offset, ast::RefKind::Member, 0,
                          candidate.tag);
             } else {
+                if ((candidate.kind == "支持库命令" ||
+                     candidate.kind == "核心库命令") &&
+                    report_unsupported_member_command(
+                        ref, candidate.lib, candidate.tag, method_index,
+                        offset)) {
+                    return true;
+                }
                 bind_ref(ref, method_index, offset,
                          candidate.lib == 0 ? ast::RefKind::Core
                                             : ast::RefKind::Lib,
@@ -2512,8 +2639,9 @@ private:
         std::uint16_t copy_lib = 0;
         std::uint32_t copy_tag = 0;
         if (library_hidden_copy_command(type.code, name, copy_lib, copy_tag)) {
-            bind_ref(ref, method_index, offset, ast::RefKind::Core, copy_lib,
-                     copy_tag);
+            bind_ref(ref, method_index, offset,
+                     copy_lib == 0 ? ast::RefKind::Core : ast::RefKind::Lib,
+                     copy_lib, copy_tag);
             return;
         }
         candidates.clear();
@@ -2545,6 +2673,12 @@ private:
     bool resolve_prebound_member(ast::Ref& ref, std::uint32_t method_index,
                                  std::uint32_t offset,
                                  ast::ExprId receiver) {
+        // 数组接收者（`arr.方法()`）不是成员查找：ECL 统一报 10091。
+        if (receiver_is_array_value(receiver, method_index)) {
+            report_array_member_call(ref, method_index, offset);
+            return true;
+        }
+        const bool prebound_dll = ref.kind == ast::RefKind::Dll;
         const TypeInfo type = expr_type(receiver, 0, method_index);
         if (!type.known) return false;
         std::vector<Candidate> candidates;
@@ -2563,22 +2697,33 @@ private:
                 collect_common_window_command(type, name, candidates);
             }
             if (candidates.empty()) {
-                // T22p：按名预绑定的目标是 CT_IS_OBJ_COPY_CMD（state
-                // bit7，如变体型 #608 复制）时，显式绑定到该命令，由
-                // CallChecker 报 ECL 36（不放行但保留统一诊断入口）。
+                // T22p：按名预绑定的目标是隐藏成员命令（state bit2
+                // HIDED；如变体型 #608 复制、eCalc 复矩阵命令、RegEx
+                // 构造函数）时，显式绑定到该命令，由 CallChecker 报 ECL 36。
                 std::uint16_t copy_lib = 0;
                 std::uint32_t copy_tag = 0;
                 if (library_hidden_copy_command(type.code, name, copy_lib,
                                                 copy_tag)) {
-                    bind_ref(ref, method_index, offset, ast::RefKind::Core,
+                    bind_ref(ref, method_index, offset,
+                             copy_lib == 0 ? ast::RefKind::Core
+                                           : ast::RefKind::Lib,
                              copy_lib, copy_tag);
                     return true;
                 }
-                // B101 S6：窗口单元（控件/菜单）上没有同名成员命令时，
-                // parse_txt 的按名预绑定不能放行——ECL 报
-                // `错误(36): 找不到指定的对象成员命令名称“X”。`
-                // （`菜单1.加入项目 ("A")` 实测）。其它已知类型仍保留
-                // parse 预绑定（类方法/跨类型同名回归口径）。
+                // 已知接收者类型上没有该成员命令：ECL 对库/成员命令调用
+                // 统一报 36（类/结构/通用型/字节集/控件均实测），不再保留
+                // parse 预绑定按名选中的跨类型同名命令或全局命令。
+                // 点号 DLL 预绑定路径保持既有回退（resolve_dll）。
+                if (!prebound_dll) {
+                    suppressed_refs_.insert(&ref);
+                    BindDiagnostic diagnostic = make_diagnostic(
+                        "ECL_36", ref, method_index, offset);
+                    diagnostic.message =
+                        "错误(36): 找不到指定的对象成员命令名称“" + name +
+                        "”。";
+                    add_error(std::move(diagnostic));
+                    return true;
+                }
                 if (type.description == "控件") {
                     BindDiagnostic diagnostic = make_diagnostic(
                         "ECL_36", ref, method_index, offset);
@@ -2608,6 +2753,12 @@ private:
             bind_ref(ref, method_index, offset, ast::RefKind::Member, 0,
                      candidate.tag);
         } else {
+            if ((candidate.kind == "支持库命令" ||
+                 candidate.kind == "核心库命令") &&
+                report_unsupported_member_command(
+                    ref, candidate.lib, candidate.tag, method_index, offset)) {
+                return true;
+            }
             bind_ref(ref, method_index, offset,
                      candidate.lib == 0 ? ast::RefKind::Core : ast::RefKind::Lib,
                      candidate.lib, candidate.tag);

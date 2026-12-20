@@ -8790,8 +8790,11 @@ Status test_w16b_boxed_object_return() {
     return {};
 }
 
-// W16b：动态实参白名单。B26 日期时间型复用静态路径的 8B double 编组，
-// 只放行该类型；数组/子程序指针/长整数等未验证编组仍必须拒绝。
+// W16b：动态实参白名单。B26 日期时间型复用静态路径的 8B double 编组；
+// 长整数型（0x80000401）实测 ECL 1.2.5.7 动态编译 rocket_support
+// `火箭_原子计数.创建/加上并取/加长整数` 接受并按 8B Long 处理
+// （2026-12-20：ECL 动态产物与 ecxx 输出均为 `真|10000000000`），已放行。
+// 子程序指针等未验证编组仍必须拒绝。
 Status test_w16b_dynamic_argument_types() {
     using codegen::detail::dynamic_argument_type_supported;
     if (!dynamic_argument_type_supported(codegen::detail::kDtDate)) {
@@ -8801,15 +8804,15 @@ Status test_w16b_dynamic_argument_types() {
          {codegen::detail::kDtInt, codegen::detail::kDtBool,
           codegen::detail::kDtDouble, codegen::detail::kDtFloat,
           codegen::detail::kDtText, codegen::detail::kDtBin,
-          codegen::detail::kDtAll, codegen::detail::kDtStatement, 0u,
+          codegen::detail::kDtAll, codegen::detail::kDtStatement,
+          codegen::detail::kDtInt64, 0u,
           1u /* 本库类型表 1 基下标（高 16 位为 0） */}) {
         if (!dynamic_argument_type_supported(type)) {
             return fail("dynamic_argument_types: 已支持类型被拒绝: 0x" +
                         std::to_string(type));
         }
     }
-    for (const std::uint32_t type :
-         {codegen::detail::kDtSubPtr, codegen::detail::kDtInt64}) {
+    for (const std::uint32_t type : {codegen::detail::kDtSubPtr}) {
         if (dynamic_argument_type_supported(type)) {
             return fail("dynamic_argument_types: 未验证类型被放行: 0x" +
                         std::to_string(type));

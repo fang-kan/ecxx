@@ -165,9 +165,15 @@ const char* const kDllTooMany = "ECL_10054";
 const char* const kUserEmptyRequired = "ECL_10043";
 const char* const kDllEmptyRequired = "ECL_10056";
 const char* const kLibTooMany = "ECL_10045";
-// B101 S5：**成员命令**（接收者 + 命令）实参过多时 ECL 报 `错误(39): 为某
-// 支持库命令提供了过多的参数。`（`列表框1.加入项目 ("a",1,2)` 实测），
-// 与普通库命令（`结束 (0)` 等，错误 10045）区分。
+// CMD_INFO.state 的隐藏成员命令位：bit2 HIDED(0x04)。这些命令不是可按名
+// 调用的成员命令（ECL 1.2.5.7 实测：eCalc `复矩阵相乘` state 0xc004 /
+// eGrid `客户区背景颜色` 0x4 / RegEx `构造函数` 0xe204 / 变体型 `复制`
+// state 0x8084 均报 36）。注意 bit8/bit9 单用（e2ee `析构对象` 0x100、
+// krnln `清除` 0x8100、EXML `释放` 0xc100）或 bit7 单用（e2ee `克隆对象`
+// 0x80）ECL 仍按名解析（分别报 10101 / 可调用），不得隐藏。
+inline constexpr std::uint32_t kHiddenMemberCommandStateMask = 0x04u;
+// B101 S5 旧注释保留历史名称（成员命令参数过多已按 ECL 1.2.5.7 实测
+// 统一为 10045；此常量不再用于诊断）。
 const char* const kLibMemberTooMany = "ECL_39";
 // ECL 10002：平坦子程序/无关程序集用隐式 self 调类方法。ECL 实测
 // `错误(10002): 指定子程序或类方法名称“取数”未找到。`——类方法只有

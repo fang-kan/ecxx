@@ -27,7 +27,16 @@ std::uint32_t lib_command_static_ret(const LibCommand* command) {
     // 标准类型码；docs/reference/krnln-abi.md §3）。运行期只写回 4B 整数
     // （codegen/method_codegen_library.cpp 同口径），名称连接/运算符检查
     // 必须按整数型参与，否则 `取类型(...) ≠ 整数` 会误报 10044。
-    if (ret == 0x32u) ret = kTypeInt;
+    // 仅 krnln（lib 0）有此特殊枚举码；第三方库 0x32 是库内类型下标。
+    if (command->lib == 0 && ret == 0x32u) ret = kTypeInt;
+    // 第三方库裸 ret_type 是库类型表 1 基下标（如 RegEx `搜索`=2 →
+    // 搜索结果、e2ee `创建键值表`=4 → 存取键值表）。打包为全局类型码
+    // `(lib_index+1)<<16 | low`，与变量声明/expression_type_code 同规则；
+    // 否则返回类型无法参与兼容检查（赋整数/文本漏报 10044）且库类型名
+    // 诊断退化为裸下标。
+    else if (command->lib != 0 && ret != 0 && (ret & 0xFFFF0000u) == 0) {
+        ret = ((static_cast<std::uint32_t>(command->lib) + 1u) << 16) | ret;
+    }
     if (ret != 0 && (command->state & 0x40u) != 0) ret |= 0x20000000u;
     return ret;
 }
@@ -406,6 +415,36 @@ private:
         return required;
     }
 
+    // 第三方库形参类型可用“本库类型表 1 基下标”（高 16 位为 0）编码
+    // （如 eCalc `复数相加` 的 `复数运算`=1、EDataStructure `加入节点` 的
+    // `节点`=1）。解析到该库的类型元数据；缺库/越界返回 nullptr（保守）。
+    const libmeta::DataTypeInfo* raw_library_arg_type(
+        const LibCommand& command, std::uint32_t raw) const {
+        if (raw == 0 || (raw >> 16) != 0) return nullptr;
+        const std::uint32_t lib = command.lib;
+        if (lib >= symbols_.lib_infos.size() ||
+            symbols_.lib_infos[lib] == nullptr) {
+            return nullptr;
+        }
+        const libmeta::LibraryInfo& info = *symbols_.lib_infos[lib];
+        if (raw > info.types.size()) return nullptr;
+        return &info.types[raw - 1u];
+    }
+
+    bool matches_raw_library_arg_type(const LibCommand& command,
+                                      std::uint32_t raw,
+                                      const ValueType& actual) const {
+        if (actual.array || actual.code == kReturnCheckUnknownType ||
+            actual.code == 0 || actual.code == kTypeGeneric) {
+            return false;
+        }
+        const std::uint32_t code = actual.code & ~0x20000000u;
+        const std::uint32_t high = (code >> 16) & 0xFFFFu;
+        const std::uint32_t low = code & 0xFFFFu;
+        return low == raw &&
+               high == static_cast<std::uint32_t>(command.lib) + 1u;
+    }
+
     // C40-2：按当前方法作用域解析变量 TAG；不同方法的同 TAG 局部不得
     // 落到另一方法的声明类型上。
     const ast::VarDecl* variable_of(std::uint32_t tag) const {
@@ -723,15 +762,29 @@ private:
     // 而不是 10050。通用型（10050）与非直接变量（10050）在调用点先行
     // 处理；文本型非数组仍由 concrete_array_variable 报 10050。
     // 数组/数组元素的 actual.code 已是元素类型。未知类型保守放行。
-    bool receive_var_array_wrong_type(const ParamSpec& spec,
+    bool receive_var_array_wrong_type(const Target& target,
+                                      const ParamSpec& spec,
                                       const ValueType& actual) const {
-        const std::uint32_t expected = spec.type & ~0x20000000u;
+        std::uint32_t expected = spec.type & ~0x20000000u;
         if (expected == 0 || expected == kTypeGeneric) return false;
+        // 第三方库形参 raw 下标（如 HPSocket_E `请求头` type=1=TNVPair_E）：
+        // 与实参数组元素全局类型码同口径打包后再比较（ECL 接受，旧实现
+        // 把 raw 1 与 0x000X0001 比较误报 10052）。
+        if (target.kind == Target::Kind::Lib && target.command != nullptr &&
+            (expected >> 16) == 0) {
+            if (raw_library_arg_type(*target.command, expected) == nullptr) {
+                return false;  // 元数据缺失：保守放行
+            }
+            expected =
+                ((static_cast<std::uint32_t>(target.command->lib) + 1u)
+                 << 16) |
+                expected;
+        }
         if (actual.code == 0 || actual.code == kReturnCheckUnknownType ||
             actual.code == kTypeGeneric) {
             return false;
         }
-        return actual.code != expected;
+        return (actual.code & ~0x20000000u) != expected;
     }
 
     // 通用型（数组或非数组）作为数组目标实参时的 ECL 诊断。ECL 1.2.5.7
@@ -956,20 +1009,50 @@ private:
                 loc, method_index);
             return;
         }
-        // T22p：CT_IS_OBJ_COPY_CMD（CMD_INFO.state bit7）是编译器克隆/整体
-        // 赋值内部使用的复制命令，不是可按名调用的成员命令。ECL 实测
-        // `v.复制 (v2)`（krnln #608，state=0x8084）报
+        // T22p：CT_IS_HIDED（CMD_INFO.state bit2）隐藏成员命令不可按名
+        // 调用。ECL 实测 `v.复制 (v2)`（krnln #608，state=0x8084 含 bit2）报
         // `错误(36): 找不到指定的对象成员命令名称“复制”。`；同一变体型
-        // 的 `v.清除 ()`（bit8）/`v.取类型 ()` 正常。此处对所有已绑定的
-        // `.e`/txt 成员调用生效（含 parse_e 预绑定 ref），显式接收者时报
-        // 36；平坦 `复制 (v, v2)`（无 dot 接收者）保持上面的 10029。
+        // 的 `v.清除 ()`（bit8 不含 bit2）/`v.取类型 ()` 正常。此处对所有
+        // 已绑定的 `.e`/txt 成员调用生效（含 parse_e 预绑定 ref），显式
+        // 接收者时报 36；平坦 `复制 (v, v2)`（无 dot 接收者）保持上面的
+        // 10029。
         if (target.kind == Target::Kind::Lib && target.member &&
             receiver != 0 && target.command != nullptr &&
-            (target.command->state & 0x80u) != 0) {
+            (target.command->state & kHiddenMemberCommandStateMask) != 0) {
             add_call_error("ECL_36", ref, target.name,
                            "错误(36): 找不到指定的对象成员命令名称“" +
                                target.name + "”。",
                            loc, method_index);
+            return;
+        }
+        // ECL 10101：成员命令带非 0 状态但未声明任何 OS 兼容位（bit15
+        // OS_WIN / bit14 OS_LINUX / bit13 OS_UNIX；如 e2ee `创建对象`
+        // 0x200、`析构对象` 0x100、`克隆对象` 0x80）时，ECL 1.2.5.7
+        // 报“不支持在现行目的操作系统平台下使用”。state==0 的旧式库
+        // （eCompress/eGrid/iext/eDB）按 Windows 兼容放行；非成员库命令
+        // （EAPI `取驱动器列表` state=0x40）ECL 也放行。
+        if (target.kind == Target::Kind::Lib && target.member &&
+            target.command != nullptr &&
+            target.command->state != 0 &&
+            (target.command->state & 0x380u) != 0 &&
+            (target.command->state & 0xE000u) == 0) {
+            std::string library_name = "支持库";
+            const std::uint32_t lib = target.command->lib;
+            if (lib < symbols_.lib_infos.size() &&
+                symbols_.lib_infos[lib] != nullptr) {
+                const libmeta::LibraryInfo& info =
+                    *symbols_.lib_infos[lib];
+                if (!info.name.empty()) library_name = info.name;
+                else if (!info.short_name.empty()) {
+                    library_name = info.short_name;
+                }
+            }
+            add_call_error(
+                "ECL_10101", ref, target.name,
+                "错误(10101): “" + library_name + "”支持库中“" +
+                    target.name +
+                    "”命令或方法不支持在现行目的操作系统平台下使用。",
+                loc, method_index);
             return;
         }
         const bool implicit_receiver =
@@ -1027,19 +1110,15 @@ private:
         }
         if (!target.varargs && actual > declared_total) {
             if (target.kind == Target::Kind::Lib) {
-                if (member) {
-                    // B101 S5：成员命令参数过多 → ECL 错误(39)。
-                    add_call_error(
-                        kLibMemberTooMany, ref, target.name,
-                        "错误(39): 为某支持库命令提供了过多的参数。", loc,
-                        method_index);
-                } else {
-                    add_call_error(
-                        kLibTooMany, ref, target.name,
-                        "调用库命令“" + target.name +
-                            "”时传递了过多的参数。",
-                        loc, method_index);
-                }
+                // ECL 1.2.5.7 实测（2026-12-20）：普通命令与成员命令
+                // （含窗口控件/第三方库成员）参数过多统一报
+                // `错误(10045): 调用库命令“X”时传递了过多的参数。`
+                // 不存在旧的错误(39) 形态。
+                add_call_error(
+                    kLibTooMany, ref, target.name,
+                    "错误(10045): 调用库命令“" + target.name +
+                        "”时传递了过多的参数。",
+                    loc, method_index);
             } else if (target.kind == Target::Kind::Dll) {
                 add_call_error(
                     kDllTooMany, ref, target.name,
@@ -1104,8 +1183,9 @@ private:
         // 因此只对“可作为 bit16 实参”的两侧做类型/尺寸比较；不可接受的
         // 实参交给下方通用 bit16 分支报 10051，且类型/尺寸错误优先。
         if (target.kind == Target::Kind::Lib && !target.member &&
-            (ref.tag == 669 || ref.tag == 670) && explicit_count == 2 &&
-            method_reachable(method_index)) {
+            target.command != nullptr && target.command->lib == 0 &&
+            ref.lib == 0 && (ref.tag == 669 || ref.tag == 670) &&
+            explicit_count == 2 && method_reachable(method_index)) {
             const std::uint32_t first_pos = args.begin + start;
             const std::uint32_t second_pos = first_pos + 1;
             if (second_pos < program_.arena.expr_children.size()) {
@@ -1434,6 +1514,131 @@ private:
                 continue;
             }
 
+            // 库命令形参 state bit2 RECEIVE_VAR（标量接收变量；不含
+            // bit3/bit4 的数组/变量或数组形态）与循环变量同口径：
+            //   * 实参须为直接非数组变量（数组元素/结构成员可），否则
+            //     ECL 10049 `需要直接提供非数组变量。`；
+            //   * 变量类型必须与形参声明完全一致，否则 ECL 10052
+            //     `为“命令”库命令参数“参数”所提供变量的数据类型错误。`；
+            //   * 非本库类型下标（高 16 位为 0）的形参按声明类型名/库类型
+            //     校验（如 EDataStructure `取当前节点(节点)`）。
+            // 空/省略实参已在上方按 10048/可空规则处理；krnln 循环头
+            // 命令 7/9 由 ReturnChecker 的循环变量专用检查负责，不重复。
+            if (target.kind == Target::Kind::Lib && target.command != nullptr &&
+                j < target.command->args.size()) {
+                const LibArg& lib_arg = target.command->args[j];
+                const bool loop_header =
+                    target.command->lib == 0 &&
+                    (target.command->index == 7 ||
+                     target.command->index == 9);
+                const bool receive_var_only =
+                    (lib_arg.state & 0x04u) != 0 &&
+                    (lib_arg.state & 0x38u) == 0 && !spec.receive_all_data;
+                if (receive_var_only && !loop_header) {
+                    const auto report_not_var = [&]() {
+                        add_call_error(
+                            "ECL_10049", ref, target.name,
+                            "错误(10049): “" + target.name +
+                                "”库命令的参数“" + spec.name +
+                                "”需要直接提供非数组变量。",
+                            loc, method_index);
+                    };
+                    const auto report_wrong_var_type = [&]() {
+                        add_call_error(
+                            kLibArgVarTypeMismatch, ref, target.name,
+                            "错误(10052): 为“" + target.name +
+                                "”库命令参数“" + spec.name +
+                                "”所提供变量的数据类型错误。",
+                            loc, method_index);
+                    };
+                    const ast::VarDecl* recv_var = nullptr;
+                    const DirectVar form =
+                        direct_variable_form(arg_id, &recv_var);
+                    bool handled = false;
+                    if (form == DirectVar::No) {
+                        if (!numeric_temp_expression(arg_id, nullptr)) {
+                            report_not_var();
+                            handled = true;
+                        }
+                        // 非常量数值算术表达式（`n＋1`/`－n`）被 ECL 当
+                        // 临时数值，继续按类型比较报 10052（若不等）。
+                    } else if (form == DirectVar::Yes) {
+                        if (actual.array || actual.code == kTypeGeneric ||
+                            (recv_var != nullptr &&
+                             (recv_var->dims > 0 ||
+                              (recv_var->flags & 8u) != 0 ||
+                              (recv_var->type & 0x20000000u) != 0))) {
+                            report_not_var();
+                            handled = true;
+                        }
+                    }
+                    if (!handled &&
+                        actual.code != kReturnCheckUnknownType &&
+                        actual.code != 0) {
+                        const std::uint32_t declared = spec.type;
+                        bool type_ok = true;
+                        if (declared != 0 &&
+                            declared != kTypeGeneric &&
+                            (declared >> 16) == 0) {
+                            const libmeta::DataTypeInfo* ti =
+                                raw_library_arg_type(*target.command,
+                                                     declared);
+                            if (ti != nullptr) {
+                                type_ok = matches_raw_library_arg_type(
+                                    *target.command, declared, actual);
+                            }
+                        } else if (declared != 0 &&
+                                   declared != kTypeGeneric) {
+                            type_ok =
+                                (actual.code & ~0x20000000u) ==
+                                (declared & ~0x20000000u);
+                        }
+                        if (!type_ok) {
+                            report_wrong_var_type();
+                            handled = true;
+                        }
+                    }
+                    if (handled) continue;
+                }
+
+                // 第三方库标量形参声明为本库类型表 1 基下标（高 16 位为 0；
+                // 如 eCalc `复数相加(复数运算)`、EDataStructure
+                // `加入节点(节点)`）：ECL 要求实参就是该库的该类型，否则
+                // 10044（`不能将“整数型”数据转换到“复数运算”数据。`）。
+                // 数组形态（state bit3/0x20）由后续数组分支处理。
+                const std::uint32_t raw_decl = lib_arg.type;
+                const bool raw_scalar_arg =
+                    raw_decl != 0 && (raw_decl >> 16) == 0 &&
+                    (lib_arg.state & 0x04u) == 0 && !spec.array &&
+                    !spec.var_or_array && !spec.receive_all_data;
+                if (raw_scalar_arg) {
+                    const libmeta::DataTypeInfo* ti =
+                        raw_library_arg_type(*target.command, raw_decl);
+                    if (ti != nullptr &&
+                        actual.code != kReturnCheckUnknownType &&
+                        actual.code != 0 && !actual.void_call) {
+                        const bool ok =
+                            !actual.array &&
+                            matches_raw_library_arg_type(
+                                *target.command, raw_decl, actual);
+                        if (!ok) {
+                            const std::string src =
+                                type_index_.display_name(actual,
+                                                         type_options_);
+                            const std::string dst =
+                                ti->name.empty() ? std::string("库类型")
+                                                 : ti->name;
+                            add_call_error(
+                                kArgTypeMismatch, ref, target.name,
+                                "错误(10044): 不能将“" + src +
+                                    "”数据转换到“" + dst + "”数据。",
+                                loc, method_index);
+                            continue;
+                        }
+                    }
+                }
+            }
+
             // B100/B102/T4b + B100-R3 Q3：数组目标/变量形参（.fne state
             // bit3/bit16）要求实参是直接变量：
             //   * RECEIVE_VAR_ARRAY：直接的具体类型数组变量，否则 10050；
@@ -1456,7 +1661,8 @@ private:
                     if (form == DirectVar::No) {
                         reject = true;
                     } else if (form == DirectVar::Yes &&
-                               receive_var_array_wrong_type(spec, actual)) {
+                               receive_var_array_wrong_type(target, spec,
+                                                            actual)) {
                         // B100-R4 Q2：直接变量但基类型不是形参的具体元素
                         // 类型（#64 取命令行：整数标量/数组/元素/形参）→
                         // 10052，码与文案逐字对齐 ECL。必须先于
