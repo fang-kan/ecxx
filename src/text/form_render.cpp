@@ -160,10 +160,22 @@ public:
           source_size_(source_size),
           events_(events),
           minimal_(minimal) {
-        method_names_.reserve(program_model_.methods.size() * 2 + 1);
-        for (const model::Method& method : program_model_.methods) {
-            if (!method.name.empty()) {
-                method_names_.emplace(method.tag, method.name);
+        method_names_shared_ = names_.method_names_map();
+        if (method_names_shared_ == nullptr) {
+            method_names_.reserve(program_model_.methods.size() * 2 + 1);
+            for (const model::Method& method : program_model_.methods) {
+                if (!method.name.empty()) {
+                    method_names_.emplace(method.tag, method.name);
+                }
+            }
+        }
+        if (events_ != nullptr) {
+            events_by_target_.reserve(events_->size() * 2 + 1);
+            for (const model::EventRecord& record : *events_) {
+                const std::uint64_t key =
+                    (static_cast<std::uint64_t>(record.window_tag) << 32) |
+                    record.target_tag;
+                events_by_target_[key].push_back(&record);
             }
         }
         if (minimal_) needs_physical_index_ = compute_needs_physical_index();
@@ -593,19 +605,20 @@ private:
                        std::uint32_t target_tag,
                        std::uint32_t type_code) const {
         if (events_ == nullptr) return;
-        std::vector<const model::EventRecord*> records;
-        for (const model::EventRecord& record : *events_) {
-            if (record.window_tag != window_tag ||
-                record.target_tag != target_tag) {
-                continue;
-            }
-            records.push_back(&record);
+        const std::uint64_t key =
+            (static_cast<std::uint64_t>(window_tag) << 32) | target_tag;
+        const auto group = events_by_target_.find(key);
+        if (group == events_by_target_.end() || group->second.empty()) {
+            return;  // 空事件不写（解析端缺失即无事件）
         }
-        if (records.empty()) return;  // 空事件不写（解析端缺失即无事件）
-        const auto method_of = [this](std::uint32_t tag) {
-            const auto found = method_names_.find(tag);
-            return found == method_names_.end() ? std::string()
-                                                : found->second;
+        const std::vector<const model::EventRecord*>& records = group->second;
+        const auto& method_names =
+            method_names_shared_ != nullptr ? *method_names_shared_
+                                            : method_names_;
+        const auto method_of = [&method_names](std::uint32_t tag) {
+            const auto found = method_names.find(tag);
+            return found == method_names.end() ? std::string()
+                                               : found->second;
         };
         if (minimal_) {
             Value map = Value::object();
@@ -932,6 +945,10 @@ private:
     std::uint64_t source_size_ = 0;
     const std::vector<model::EventRecord>* events_ = nullptr;
     std::unordered_map<std::uint32_t, std::string> method_names_;
+    const std::unordered_map<std::uint32_t, std::string>* method_names_shared_ =
+        nullptr;
+    std::unordered_map<std::uint64_t, std::vector<const model::EventRecord*>>
+        events_by_target_;
     bool minimal_ = false;
     // 仅 minimal：默认“控件先序 + 菜单声明序”与原始物理顺序不一致时为真。
     bool needs_physical_index_ = false;

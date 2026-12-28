@@ -2523,6 +2523,22 @@ private:
     std::uint8_t ref_value_ = 0;
 };
 
+void clear_imported_reachable(const ast::Program& program,
+                              const BindOptions& options,
+                              std::vector<std::uint8_t>& reachable) {
+    if (options.imported_method_tags.empty()) return;
+    const std::unordered_set<std::uint32_t> imported(
+        options.imported_method_tags.begin(),
+        options.imported_method_tags.end());
+    for (std::size_t i = 0; i < program.methods.size() &&
+                            i < reachable.size();
+         ++i) {
+        if (imported.find(program.methods[i].tag) != imported.end()) {
+            reachable[i] = 0;
+        }
+    }
+}
+
 // base 为调用图可达集合；返回 base ∪ 可达方法里 `&方法` 目标的调用闭包。
 // skip_method_tags（导入模块方法）不再作为根，也不会被扫描。
 std::vector<std::uint8_t> method_reachability_with_subptr(
@@ -4299,16 +4315,7 @@ public:
         return_options.event_method_tags = options_.event_method_tags;
         std::vector<std::uint8_t> reachable =
             compute_reachable_methods(program_, return_options);
-        if (!imported_method_tags_.empty()) {
-            for (std::size_t i = 0; i < program_.methods.size() &&
-                                    i < reachable.size();
-                 ++i) {
-                if (imported_method_tags_.find(program_.methods[i].tag) !=
-                    imported_method_tags_.end()) {
-                    reachable[i] = 0;
-                }
-            }
-        }
+        clear_imported_reachable(program_, options_, reachable);
         // B100 Q3：`&方法` 目标并入共享可达集合，CallChecker/check_returns
         // 与 10092/SubPtr 同口径（ECL 把 `&f` 当编译根）。
         reachable = method_reachability_with_subptr(program_, reachable,
@@ -5305,9 +5312,11 @@ void check_returns_with_libraries(const ast::Program& program,
         options.imported_method_tags.end());
     // B100 Q3：`&方法` 目标并入共享可达集合（ECL 把它当编译根；
     // check_returns_with_libraries 的 CallChecker/check_returns 同口径）。
-    std::vector<std::uint8_t> reachable = method_reachability_with_subptr(
-        program, compute_reachable_methods(program, return_options),
-        &imported_method_tags);
+    std::vector<std::uint8_t> reachable =
+        compute_reachable_methods(program, return_options);
+    clear_imported_reachable(program, options, reachable);
+    reachable = method_reachability_with_subptr(program, reachable,
+                                                &imported_method_tags);
     return_options.reachable = &reachable;
     // C97-1 / B98：`.e` exe 通路与 check 同口径拒绝 `&方法` 目标形参
     // （10060 数组 / 10061 可空 / 10063 字节集）。

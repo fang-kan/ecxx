@@ -4,6 +4,7 @@
 #include "common/encoding.h"
 #include "common/file_io.h"
 #include "common/json.h"
+#include "common/stage_trace.h"
 #include "text/egrid_gridhead.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -16,9 +17,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <map>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -445,7 +448,9 @@ bool parse_block(const common::json::Value& entry, ProbeBlock& out) {
 bool run_request(const std::wstring& exe, const std::wstring& temp_base,
                  std::string_view mode, const common::json::Value& request,
                  std::uint32_t timeout_ms, common::json::Value& response,
-                 std::string& error) {
+                 std::string& error, std::string_view label = "request") {
+    const bool trace = common::stage_trace_enabled();
+    auto trace_clock = common::StageClock::now();
     TempFile request_file;
     TempFile response_file;
     if (!make_temp_file(temp_base, L".req.json", request_file) ||
@@ -463,15 +468,29 @@ bool run_request(const std::wstring& exe, const std::wstring& temp_base,
         error = "写请求失败: " + written.to_string();
         return false;
     }
+    const auto after_write = common::StageClock::now();
     const ChildStatus status = run_winprop_child(
         exe, mode, request_file.wide, response_file.wide, timeout_ms, error);
-    if (status != ChildStatus::kOk) return false;
+    const auto after_spawn = common::StageClock::now();
+    if (status != ChildStatus::kOk) {
+        if (trace) {
+            std::fprintf(stderr,
+                         "probe.run_request label=%.*s req_bytes=%zu "
+                         "serialize=%.3fms spawn=%.3fms ok=0\n",
+                         static_cast<int>(label.size()), label.data(),
+                         serialized.size(),
+                         common::stage_ms(trace_clock, after_write),
+                         common::stage_ms(after_write, after_spawn));
+        }
+        return false;
+    }
 
     auto bytes = common::read_all(response_file.utf8);
     if (!bytes.ok()) {
         if (error.empty()) error = "响应缺失";
         return false;
     }
+    const auto after_read = common::StageClock::now();
     const std::string_view text(
         reinterpret_cast<const char*>(bytes.value().data()),
         bytes.value().size());
@@ -480,7 +499,45 @@ bool run_request(const std::wstring& exe, const std::wstring& temp_base,
         error = "响应 JSON 非法";
         return false;
     }
+    const auto after_parse = common::StageClock::now();
     response = parsed.take();
+    if (trace) {
+        std::fprintf(stderr,
+                     "probe.run_request label=%.*s mode=%.*s req_bytes=%zu "
+                     "resp_bytes=%zu serialize=%.3fms spawn=%.3fms "
+                     "read=%.3fms parse=%.3fms\n",
+                     static_cast<int>(label.size()), label.data(),
+                     static_cast<int>(mode.size()), mode.data(),
+                     serialized.size(), bytes.value().size(),
+                     common::stage_ms(trace_clock, after_write),
+                     common::stage_ms(after_write, after_spawn),
+                     common::stage_ms(after_spawn, after_read),
+                     common::stage_ms(after_read, after_parse));
+        // 汇总子进程内写入 response 的 timing 字段。
+        std::map<std::string, double> child_timing;
+        std::size_t timed_entries = 0;
+        for (const common::json::Value& entry : response.items()) {
+            if (!entry.is_object()) continue;
+            const common::json::Value* timing = entry.find("timing");
+            if (timing == nullptr || !timing->is_object()) continue;
+            ++timed_entries;
+            for (const auto& [key, value] : timing->members()) {
+                if (value.is_number()) child_timing[key] += value.as_number();
+            }
+        }
+        if (timed_entries != 0) {
+            std::string line = "probe.child label=" + std::string(label) +
+                               " entries=" + std::to_string(timed_entries);
+            for (const auto& [key, value] : child_timing) {
+                char buffer[128];
+                std::snprintf(buffer, sizeof(buffer), " %s=%.3f",
+                              key.c_str(), value);
+                line += buffer;
+            }
+            line += "\n";
+            std::fputs(line.c_str(), stderr);
+        }
+    }
     return true;
 }
 
@@ -536,16 +593,40 @@ std::uint32_t probe_retry_timeout_ms(std::uint32_t remaining_budget_ms,
 
 bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
                                 std::string& warning) {
+    const bool trace = common::stage_trace_enabled();
+    auto trace_clock = common::StageClock::now();
+    const auto trace_mark = [&](const char* name) {
+        if (!trace) return;
+        const auto now = common::StageClock::now();
+        std::fprintf(stderr, "probe.%s=%.3fms\n", name,
+                     common::stage_ms(trace_clock, now));
+        trace_clock = now;
+    };
     // 去重：同一 (type_code, block) 只探测一次。默认跳过危险库的条目：
     // 它们既不进入真实块探测，也不产生默认块/默认块 write 请求。
     std::vector<ProbeItem> unique;
+    std::vector<std::string> unique_keys;
     std::vector<std::string> skipped_libs;
     {
+        // 环境变量每次 probe() 入口读一次（测试会在进程内改值），
+        // 避免对每个条目重复 GetEnvironmentVariableA + 构造列表。
+        std::vector<std::string> skip_lower;
+        for (const std::string& name : probe_skip_libraries()) {
+            skip_lower.push_back(ascii_lower(name));
+        }
+        const auto library_skipped = [&skip_lower](std::string_view lib) {
+            const std::string lowered = ascii_lower(lib);
+            for (const std::string& skipped : skip_lower) {
+                if (skipped == lowered) return true;
+            }
+            return false;
+        };
         std::unordered_set<std::string> seen;
         unique.reserve(items.size());
+        unique_keys.reserve(items.size());
         for (const ProbeItem& item : items) {
             if (item.lib.empty() || item.block.empty()) continue;
-            if (is_probe_skipped_library(item.lib)) {
+            if (library_skipped(item.lib)) {
                 bool recorded = false;
                 for (const std::string& name : skipped_libs) {
                     if (name == item.lib) {
@@ -556,10 +637,16 @@ bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
                 if (!recorded) skipped_libs.push_back(item.lib);
                 continue;
             }
-            const std::string key = probe_key(item.type_code, item.block);
+            std::string key = probe_key(item.type_code, item.block);
             if (!seen.insert(key).second) continue;
             unique.push_back(item);
+            unique_keys.push_back(std::move(key));
         }
+    }
+    trace_mark("dedup");
+    if (trace) {
+        std::fprintf(stderr, "probe.counts input=%zu unique=%zu skipped=%zu\n",
+                     items.size(), unique.size(), skipped_libs.size());
     }
     std::string verbose_value;
     if (!skipped_libs.empty() &&
@@ -587,6 +674,7 @@ bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
     struct PlanEntry {
         bool is_default = false;
         std::uint32_t type_code = 0;
+        std::size_t unique_index = 0;
         std::string key;
         std::vector<std::uint8_t> block;
     };
@@ -595,23 +683,32 @@ bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
     std::unordered_map<std::uint32_t, std::string> type_lib;
     common::json::Value read_request = common::json::Value::array();
 
-    for (const ProbeItem& item : unique) {
+    for (std::size_t ui = 0; ui < unique.size(); ++ui) {
+        const ProbeItem& item = unique[ui];
         type_lib.emplace(item.type_code, item.lib);
         PlanEntry entry;
         entry.type_code = item.type_code;
-        entry.key = probe_key(item.type_code, item.block);
+        entry.unique_index = ui;
+        entry.key = unique_keys[ui];
         entry.block = item.block;
         common::json::Value request = common::json::Value::object();
         request.set("lib", common::json::Value::string(item.lib));
         request.set("type_code",
                     common::json::Value::integer(
                         static_cast<std::int64_t>(item.type_code)));
-        request.set("block_hex",
-                    common::json::Value::string(hex_encode(item.block)));
+        // key 已在去重阶段编码过一次（type:HEX），此处复用其 hex 部分。
+        const std::size_t colon = entry.key.find(':');
+        request.set(
+            "block_hex",
+            common::json::Value::string(
+                colon == std::string::npos
+                    ? std::string()
+                    : entry.key.substr(colon + 1)));
         read_request.push(std::move(request));
         plan.push_back(std::move(entry));
     }
-    // 每个 (库, type) 追加一次空块默认值探测。
+    // 每个 (库, type) 追加一次空块默认值探测；同单元顺带导出当前版本默认块
+    // （用于旧版本判断与全默认块识别，替代原先单独一次 write 子进程）。
     for (const auto& [type_code, lib] : type_lib) {
         PlanEntry entry;
         entry.is_default = true;
@@ -623,24 +720,45 @@ bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
                     common::json::Value::integer(
                         static_cast<std::int64_t>(type_code)));
         request.set("block_hex", common::json::Value::string(""));
+        request.set("with_block", common::json::Value::boolean(true));
         read_request.push(std::move(request));
         plan.push_back(std::move(entry));
+    }
+    trace_mark("build_read_req");
+    if (trace) {
+        std::fprintf(stderr, "probe.counts types=%zu plan=%zu\n",
+                     type_lib.size(), plan.size());
     }
 
     std::vector<ProbeBlock> read_blocks(plan.size());
     std::vector<bool> read_done(plan.size(), false);
+    std::vector<std::vector<std::uint8_t>> read_default_blocks(plan.size());
+    std::vector<bool> read_default_block_ok(plan.size(), false);
+    const auto capture_default_block =
+        [&](std::size_t index, const common::json::Value& entry) {
+            if (index >= plan.size() || !plan[index].is_default) return;
+            const common::json::Value* hex = entry.find("block_hex");
+            if (hex == nullptr || !hex->is_string()) return;
+            std::vector<std::uint8_t> bytes;
+            if (!hex_decode(hex->as_string(), bytes)) return;
+            read_default_blocks[index] = std::move(bytes);
+            read_default_block_ok[index] = true;
+        };
     common::json::Value read_response;
     std::string error;
     if (run_request(exe, temp_base, "read", read_request, kProbeTimeoutMs,
-                    read_response, error)) {
+                    read_response, error, "read")) {
+        trace_mark("read_child");
         if (read_response.items().size() != plan.size()) {
             warning = "响应条目数与请求不一致";
             return false;
         }
         for (std::size_t i = 0; i < plan.size(); ++i) {
             (void)parse_block(read_response.items()[i], read_blocks[i]);
+            capture_default_block(i, read_response.items()[i]);
             read_done[i] = true;
         }
+        trace_mark("parse_read_resp");
     } else if (!probe_error_is_timeout(error)) {
         // 非超时失败（启动失败/响应缺失等）：沿用旧语义，整批回退。
         warning = error;
@@ -648,7 +766,9 @@ bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
     } else {
         // 批量超时：拆成单项逐一重试，只让超时/失败的条目不可用。
         // 单项超时 5s、总预算 60s，避免最坏 N×10s。
+        trace_mark("read_child_timeout");
         std::uint32_t budget = kProbeRetryBudgetMs;
+        std::size_t retried = 0;
         for (std::size_t i = 0; i < plan.size(); ++i) {
             const std::uint32_t timeout =
                 probe_retry_timeout_ms(budget, kProbeSingleItemTimeoutMs);
@@ -659,7 +779,8 @@ bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
             std::string item_error;
             const auto started = std::chrono::steady_clock::now();
             const bool ok = run_request(exe, temp_base, "read", single,
-                                        timeout, single_response, item_error);
+                                        timeout, single_response, item_error,
+                                        "retry_read");
             const auto elapsed = std::chrono::duration_cast<
                 std::chrono::milliseconds>(std::chrono::steady_clock::now() -
                                            started);
@@ -671,8 +792,13 @@ bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
                          ? 0
                          : budget - static_cast<std::uint32_t>(spent);
             if (!ok || single_response.items().size() != 1) continue;
+            ++retried;
             (void)parse_block(single_response.items()[0], read_blocks[i]);
+            capture_default_block(i, single_response.items()[0]);
             read_done[i] = true;
+        }
+        if (trace) {
+            std::fprintf(stderr, "probe.retry retried=%zu\n", retried);
         }
         std::size_t usable = 0;
         for (const ProbeBlock& block : read_blocks) {
@@ -688,54 +814,27 @@ bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
             warning += "属性探测部分项超时/失败（" +
                        std::to_string(failed) + " 项）";
         }
+        trace_mark("retry_read");
     }
     std::unordered_set<std::uint32_t> writable_types;
     for (std::size_t i = 0; i < plan.size(); ++i) {
-        if (!read_done[i]) continue;
-        if (plan[i].is_default) {
-            defaults_[plan[i].key] = std::move(read_blocks[i]);
-        } else {
-            if (read_blocks[i].ok) writable_types.insert(plan[i].type_code);
-            blocks_[plan[i].key] = std::move(read_blocks[i]);
+        if (plan[i].is_default || !read_done[i]) continue;
+        if (read_blocks[i].ok) writable_types.insert(plan[i].type_code);
+        blocks_[plan[i].key] = std::move(read_blocks[i]);
+    }
+    for (std::size_t i = 0; i < plan.size(); ++i) {
+        if (!plan[i].is_default) continue;
+        if (read_done[i]) defaults_[plan[i].key] = std::move(read_blocks[i]);
+        // 与旧语义一致：只有存在可用真实块的类型才记录默认块。
+        if (read_default_block_ok[i] &&
+            writable_types.count(plan[i].type_code) != 0) {
+            default_blocks_[type_key(plan[i].type_code)] =
+                std::move(read_default_blocks[i]);
         }
     }
-
-    // 第二次子进程：空 base、无更新 → 当前版本默认块（首 4B 用于版本比较）。
-    // 失败只意味着无法判断旧版本，不影响已取到的属性值。
-    common::json::Value write_request = common::json::Value::array();
-    std::vector<std::uint32_t> write_types;
-    write_types.reserve(type_lib.size());
-    for (const auto& [type_code, lib] : type_lib) {
-        // 部分项超时路径下，没有可用真实块的类型不必再花一次子进程。
-        if (writable_types.count(type_code) == 0) continue;
-        common::json::Value request = common::json::Value::object();
-        request.set("lib", common::json::Value::string(lib));
-        request.set("type_code",
-                    common::json::Value::integer(
-                        static_cast<std::int64_t>(type_code)));
-        request.set("base_hex", common::json::Value::string(""));
-        write_request.push(std::move(request));
-        write_types.push_back(type_code);
-    }
-    common::json::Value write_response;
-    std::string write_error;
-    if (!write_request.items().empty() &&
-        run_request(exe, temp_base, "write", write_request, kProbeTimeoutMs,
-                    write_response, write_error) &&
-        write_response.items().size() == write_types.size()) {
-        for (std::size_t i = 0; i < write_types.size(); ++i) {
-            const common::json::Value& entry = write_response.items()[i];
-            const common::json::Value* ok = entry.find("ok");
-            const common::json::Value* hex = entry.find("block_hex");
-            if (ok == nullptr || !ok->is_bool() || !ok->as_bool() ||
-                hex == nullptr || !hex->is_string()) {
-                continue;
-            }
-            std::vector<std::uint8_t> bytes;
-            if (!hex_decode(hex->as_string(), bytes)) continue;
-            default_blocks_[type_key(write_types[i])] = std::move(bytes);
-        }
-    }
+    trace_mark("store_read_resp");
+    // 默认块已随 read 子进程同单元导出（不再起第二次默认块 write 子进程）。
+    trace_mark("default_write");
 
     // 旧版本块：真实块与当前版本默认块首 4B 不同 → 整条不可用。
     for (const PlanEntry& entry : plan) {
@@ -751,12 +850,14 @@ bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
             if (block != blocks_.end()) block->second.ok = false;
         }
     }
+    trace_mark("version_check");
 
     // 重建验证：用探测出的非默认属性从空 base 写回（与 t2e 同策略：先结构型
     // 再标量），若不能逐字节还原原块，则该条目不可由 `属性` 重建（调用方回退
     // `扩展数据`）。这保证 e2t 输出的 `属性` 一定能被 t2e 动态还原。
     struct VerifyPlan {
         std::string key;
+        std::size_t unique_index = 0;
         std::vector<ProbeUpdate> structural;
         std::vector<ProbeUpdate> scalar;
         std::vector<std::uint8_t> original;
@@ -774,6 +875,7 @@ bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
         if (block == blocks_.end() || !block->second.ok) continue;
         VerifyPlan vp;
         vp.key = entry.key;
+        vp.unique_index = entry.unique_index;
         vp.original = entry.block;
         {
             const auto lib = type_lib.find(entry.type_code);
@@ -809,6 +911,18 @@ bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
         }
         verify.push_back(std::move(vp));
     }
+    trace_mark("verify_plan");
+    if (trace) {
+        std::size_t structural_total = 0;
+        std::size_t scalar_total = 0;
+        for (const VerifyPlan& vp : verify) {
+            structural_total += vp.structural.size();
+            scalar_total += vp.scalar.size();
+        }
+        std::fprintf(stderr,
+                     "probe.counts verify=%zu structural=%zu scalar=%zu\n",
+                     verify.size(), structural_total, scalar_total);
+    }
     if (!verify.empty()) {
         auto make_item = [](const ProbeItem& source,
                             const std::vector<ProbeUpdate>& updates,
@@ -826,23 +940,13 @@ bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
         for (std::size_t i = 0; i < verify.size(); ++i) {
             if (!verify[i].structural.empty() ||
                 (verify[i].structural.empty() && verify[i].scalar.empty())) {
-                // 找到该 key 对应的原始 ProbeItem（lib 用于加载支持库）。
-                ProbeItem source;
-                source.type_code = 0;
-                for (const PlanEntry& entry : plan) {
-                    if (!entry.is_default && entry.key == verify[i].key) {
-                        source.type_code = entry.type_code;
-                        break;
-                    }
+                // 原始 ProbeItem 下标在 VerifyPlan 构造时已记录，
+                // 避免 O(V×N) 重复扫描/整块 hex 编码。
+                if (verify[i].unique_index >= unique.size()) {
+                    verify[i].bad = true;
+                    continue;
                 }
-                for (const ProbeItem& item : unique) {
-                    const std::string key =
-                        probe_key(item.type_code, item.block);
-                    if (key == verify[i].key) {
-                        source = item;
-                        break;
-                    }
-                }
+                const ProbeItem& source = unique[verify[i].unique_index];
                 if (source.type_code == 0) {
                     verify[i].bad = true;
                     continue;
@@ -851,6 +955,10 @@ bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
                     make_item(source, verify[i].structural, {}));
                 phase1_plans.push_back(i);
             }
+        }
+        trace_mark("phase1_plan");
+        if (trace) {
+            std::fprintf(stderr, "probe.counts phase1=%zu\n", phase1.size());
         }
         std::string verify_warning;
         if (!phase1.empty()) {
@@ -871,18 +979,17 @@ bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
                 }
             }
         }
+        trace_mark("phase1_write");
         // 阶段 2：标量属性（以阶段 1 块为 base；仅标量时 base 为空）。
         std::vector<ProbeWriteItem> phase2;
         std::vector<std::size_t> phase2_plans;
         for (std::size_t i = 0; i < verify.size(); ++i) {
             if (verify[i].bad || verify[i].scalar.empty()) continue;
-            ProbeItem source;
-            for (const ProbeItem& item : unique) {
-                if (probe_key(item.type_code, item.block) == verify[i].key) {
-                    source = item;
-                    break;
-                }
+            if (verify[i].unique_index >= unique.size()) {
+                verify[i].bad = true;
+                continue;
             }
+            const ProbeItem& source = unique[verify[i].unique_index];
             if (source.type_code == 0) {
                 verify[i].bad = true;
                 continue;
@@ -892,6 +999,10 @@ bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
             phase2.push_back(make_item(source, verify[i].scalar,
                                        std::move(base)));
             phase2_plans.push_back(i);
+        }
+        trace_mark("phase2_plan");
+        if (trace) {
+            std::fprintf(stderr, "probe.counts phase2=%zu\n", phase2.size());
         }
         if (!phase2.empty()) {
             std::vector<ProbeWriteBlock> results;
@@ -911,6 +1022,7 @@ bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
                 }
             }
         }
+        trace_mark("phase2_write");
         for (const VerifyPlan& plan : verify) {
             bool bad = plan.bad || !plan.have_block;
             if (!bad && plan.egrid_gridhead) {
@@ -928,6 +1040,7 @@ bool WindowPropertyProbe::probe(const std::vector<ProbeItem>& items,
                 if (block != blocks_.end()) block->second.ok = false;
             }
         }
+        trace_mark("final_compare");
     }
     return true;
 }
@@ -1043,7 +1156,7 @@ bool WindowPropertyProbe::write(const std::vector<ProbeWriteItem>& items,
     common::json::Value response;
     std::string error;
     if (!run_request(exe, temp_base, "write", request, kProbeTimeoutMs,
-                     response, error)) {
+                     response, error, "write")) {
         warning = error;
         return false;
     }

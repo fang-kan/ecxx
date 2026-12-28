@@ -1,6 +1,9 @@
 #include "cli/cli_internal.h"
 
 #include "cli/cli_json.h"
+#include "common/stage_trace.h"
+
+#include <cstdio>
 
 namespace ecxx::cli {
 
@@ -11,6 +14,16 @@ namespace {
 
 int e2t_command_impl(CommandContext& context) {
     const auto start = std::chrono::steady_clock::now();
+    // ECXX_STAGE_TRACE 阶段计时：默认关闭，只写 stderr，不影响产物/退出码。
+    const bool stage_trace = common::stage_trace_enabled();
+    auto stage_clock = start;
+    const auto stage_mark = [&](const char* name) {
+        if (!stage_trace) return;
+        const auto now = std::chrono::steady_clock::now();
+        std::fprintf(stderr, "e2t.%s=%.3fms\n", name,
+                     common::stage_ms(stage_clock, now));
+        stage_clock = now;
+    };
     constexpr std::string_view kUsage =
         "e2t <in.e> <out_dir> [--strict] [--clean] [--quiet] [--json]"
         " [--module-dir <dir>]...";
@@ -116,6 +129,7 @@ int e2t_command_impl(CommandContext& context) {
             return reject_clean("它是输入 .e 的父目录/祖先目录（会删除源码）");
         }
     }
+    stage_mark("args");
     container::Container parsed;
     const common::Status container_status = parsed.parse_file(input_path);
     if (!container_status.ok()) {
@@ -123,6 +137,7 @@ int e2t_command_impl(CommandContext& context) {
                     << "\n";
         return 3;
     }
+    stage_mark("container");
     const std::size_t program_index =
         find_segment(parsed, model::kProgramSegmentTypeTag);
     if (program_index == parsed.segment_count()) {
@@ -136,6 +151,7 @@ int e2t_command_impl(CommandContext& context) {
         return 3;
     }
     const model::ProgramSegment& program_model = program_result.value();
+    stage_mark("program_seg");
 
     model::ResourceSegment resource_model;
     const std::size_t resource_index =
@@ -150,6 +166,7 @@ int e2t_command_impl(CommandContext& context) {
         }
         resource_model = resource_result.take();
     }
+    stage_mark("resource_seg");
 
     // 窗口模型（W26a）：form.json 需要控件/菜单树与原始扩展字节。
     model::WindowSet window_set;
@@ -166,8 +183,11 @@ int e2t_command_impl(CommandContext& context) {
         }
     }
 
+    stage_mark("windows");
+
     const model::ModuleInfo module_info = model::parse_module_info(parsed);
     const model::ModuleInfoScope module_scope(&module_info);
+    stage_mark("module_info");
 
     codec::set_default_source_path(input_path);
     auto ast_result = codec::parse_e(program_model, &resource_model);
@@ -177,6 +197,7 @@ int e2t_command_impl(CommandContext& context) {
         return 3;
     }
     const ast::Program& program = ast_result.value();
+    stage_mark("parse_e");
 
     // 0x500 符号名/0x0E 分组/0x0B 公开动作统一来自 model 层。
     const std::unordered_map<std::uint32_t, std::string>& symbol_names =
@@ -446,6 +467,7 @@ int e2t_command_impl(CommandContext& context) {
         }
     }
 
+    stage_mark("options");
     auto project_result =
         text::emit_txt(program, program_model, resource_model, options);
     if (!project_result.ok()) {
@@ -453,6 +475,7 @@ int e2t_command_impl(CommandContext& context) {
                     << project_result.status().to_string() << "\n";
         return 3;
     }
+    stage_mark("emit_txt");
     text::TextProject project = project_result.take();
     if (!project.warning.empty()) {
         context.err << "e2t: warning: " << project.warning << "\n";
@@ -500,6 +523,8 @@ int e2t_command_impl(CommandContext& context) {
         }
     }
 
+    stage_mark("write_files");
+
     // e2t 总是创建 代码/窗口/资源 三个目录（窗口渲染未支持时 窗口 为空）。
     for (const std::string_view name : {"代码", "窗口", "资源"}) {
         std::string ignored;
@@ -508,6 +533,7 @@ int e2t_command_impl(CommandContext& context) {
                               common::path_join(name, "_")),
             ignored);
     }
+    stage_mark("ensure_dirs");
 
     const double elapsed =
         elapsed_ms(start, std::chrono::steady_clock::now());

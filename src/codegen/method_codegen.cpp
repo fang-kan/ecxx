@@ -2,6 +2,8 @@
 
 #include "ast/visit.h"
 
+#include <memory>
+
 namespace ecxx::codegen {
 namespace detail {
 namespace {
@@ -46,12 +48,34 @@ protected:
         }
     }
 };
+
+// 每线程复用同一个 visitor（seen 表只按 arena 规模分配一次，reset() 是
+// O(1) 代际递增），避免每个方法构造 O(全程序节点数) 的去重数组。
+struct InlineMachineCodeScanCache {
+    const ast::Program* program = nullptr;
+    std::size_t stmt_count = 0;
+    std::size_t expr_count = 0;
+    std::unique_ptr<InlineMachineCodeScanner> scanner;
+};
 }  // namespace
 
 bool method_has_inline_machine_code(const ast::Program& program,
                                     const ast::Method& method) {
     if (method.body == 0) return false;
-    InlineMachineCodeScanner scanner(program);
+    thread_local InlineMachineCodeScanCache cache;
+    const std::size_t stmt_count = program.arena.stmts.size();
+    const std::size_t expr_count = program.arena.exprs.size();
+    if (cache.program != &program || cache.stmt_count != stmt_count ||
+        cache.expr_count != expr_count) {
+        cache.scanner = std::make_unique<InlineMachineCodeScanner>(program);
+        cache.program = &program;
+        cache.stmt_count = stmt_count;
+        cache.expr_count = expr_count;
+    } else {
+        cache.scanner->reset();
+    }
+    InlineMachineCodeScanner& scanner = *cache.scanner;
+    scanner.found = false;
     scanner.visit_stmt(method.body);
     return scanner.found;
 }
@@ -99,7 +123,8 @@ std::string method_display_name(const UserMethodTarget& target) {
 // ---------- 帧布局 ----------
 
 // W24：窗口/控件/菜单对象形参判定（延迟定义）。
-common::Status build_layout(Context& ctx, const LocalUseScan* scan) {
+common::Status build_layout(Context& ctx, const LocalUseScan* scan,
+                            const bool* inline_machine_code_hint) {
     const ast::Program& program = ctx.program;
     // EPK/易模块方法：ECL 外部调用方对文本形参压“4B 文本槽地址”，
     // 方法体 `[ebp+offset]` 是槽地址、`[[ebp+offset]]` 才是文本指针。
@@ -118,9 +143,12 @@ common::Status build_layout(Context& ctx, const LocalUseScan* scan) {
     // 这类方法用手写机器码直接扫描 ECL 形参帧（edge `调用com`），12B
     // MDATA 会破坏其栈偏移假设；调用点也按目标的 UserMethodTarget 标志
     // 保持旧 4B 压栈。
+    const bool inline_machine_code =
+        inline_machine_code_hint != nullptr
+            ? *inline_machine_code_hint
+            : method_has_inline_machine_code(program, ctx.method);
     const bool legacy_all_abi =
-        method_has_all_param(program, ctx.method) &&
-        method_has_inline_machine_code(program, ctx.method);
+        method_has_all_param(program, ctx.method) && inline_machine_code;
     // 批 99：通用型形参 ABI 不一致只约束**真正进 EPK 导出表**的方法
     // （ECL 外部调用方按 4B/8B/16B 压栈，被调方按 12B 读）。模块私有
     // 方法不对外暴露，ECL 只有模块内部调用约定，不存在该冲突；因此这里
@@ -1399,10 +1427,15 @@ common::Result<GeneratedMethod> generate_method_ex_impl(
             warnings->push_back(warning);
         }
     }
+    // 批 68：`置入代码` 判定只算一次（build_layout 的 legacy_all_abi 与下方
+    // plan_class_receiver_slots 共用同一结果）。
+    const bool inline_machine_code =
+        method_has_inline_machine_code(ctx.program, method);
     // C24-6：引用面扫描必须先于 build_layout——未被引用的局部不建槽，
     // 从而零初始化/序言构造/尾声析构/owned 释放都自然跳过（ECL 同形）。
     const LocalUseScan local_use = scan_local_use(ctx);
-    if (auto status = build_layout(ctx, &local_use); !status.ok()) {
+    if (auto status = build_layout(ctx, &local_use, &inline_machine_code);
+        !status.ok()) {
         return status;
     }
     // C28-2：记录本方法实际保留的参数/局部类型码与返回类型，供
@@ -1418,7 +1451,7 @@ common::Result<GeneratedMethod> generate_method_ex_impl(
         plan_loop_temps(ctx, method.body, 0);
         plan_find_file_slots(ctx, method.body, 0);
         // class-model 2a：临时接收者隐藏槽必须排在 loop/find 之后。
-        if (!method_has_inline_machine_code(ctx.program, method)) {
+        if (!inline_machine_code) {
             plan_class_receiver_slots(ctx, method.body, 0);
         }
     }

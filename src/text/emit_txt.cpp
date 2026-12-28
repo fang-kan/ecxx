@@ -5,6 +5,7 @@
 #include "common/encoding.h"
 #include "common/hash.h"
 #include "common/json.h"
+#include "common/stage_trace.h"
 #include "common/text_util.h"
 #include "libmeta/view.h"
 #include "model/window_model.h"
@@ -939,7 +940,11 @@ std::string Renderer::lib_short_name(std::uint16_t lib) const {
 }
 
 const LibMetadata* Renderer::library_for(std::uint16_t lib) const {
-    return libmeta_.find(lib_short_name(lib));
+    if (lib < program_model_.support_libs.size()) {
+        return libmeta_.find(program_model_.support_libs[lib].short_name);
+    }
+    const std::string fallback = "lib" + std::to_string(lib);
+    return libmeta_.find(fallback);
 }
 
 // 类型码 = (库序号+1)<<16 | (类型索引+1)，与 form JSON / `.e` 编码一致；
@@ -1664,8 +1669,16 @@ std::vector<std::string> collect_support_names(
 class EmitFormRenderNames final : public FormRenderNames {
 public:
     EmitFormRenderNames(const Renderer& renderer,
-                        const WindowPropertyProbe* probe)
-        : renderer_(renderer), probe_(probe) {}
+                        const WindowPropertyProbe* probe,
+                        const model::ProgramSegment& program_model)
+        : renderer_(renderer), probe_(probe) {
+        method_names_.reserve(program_model.methods.size() * 2 + 1);
+        for (const model::Method& method : program_model.methods) {
+            if (!method.name.empty()) {
+                method_names_.emplace(method.tag, method.name);
+            }
+        }
+    }
 
     std::string type_name(std::uint32_t type_code) const override {
         return renderer_.type_name_for_export(type_code);
@@ -1715,11 +1728,16 @@ public:
         return images_.externalize(bytes, ud, reference);
     }
     const FormImageExternalizer& images() const { return images_; }
+    const std::unordered_map<std::uint32_t, std::string>* method_names_map()
+        const override {
+        return &method_names_;
+    }
 
 private:
     const Renderer& renderer_;
     const WindowPropertyProbe* probe_ = nullptr;
     mutable FormImageExternalizer images_;
+    std::unordered_map<std::uint32_t, std::string> method_names_;
 };
 
 // ---- e2t 分段 1：工程元数据（配置.config.json） ----
@@ -2549,7 +2567,7 @@ std::vector<ProbeItem> collect_window_probe_items(
         return program_model.support_libs[lib - 1].short_name;
     };
     const auto add = [&](std::uint32_t raw_code,
-                         std::span<const std::uint8_t> block,
+                         std::vector<std::uint8_t> block,
                          bool is_window_self) {
         if (block.empty()) return;
         std::uint32_t code = raw_code & ~0x20000000u;
@@ -2566,16 +2584,15 @@ std::vector<ProbeItem> collect_window_probe_items(
         ProbeItem item;
         item.lib = std::move(lib);
         item.type_code = code;
-        item.block.assign(block.begin(), block.end());
+        item.block = std::move(block);
         items.push_back(std::move(item));
     };
     for (const model::WindowModel& window : set.windows) {
         const model::Control& self = window.self_entry;
         add(self.type_code, self.extension_raw, true);
         for (const model::Control& control : window.controls) {
-            const std::vector<std::uint8_t> extension =
-                form_entry_extension(window, control);
-            add(control.type_code, extension, false);
+            add(control.type_code, form_entry_extension(window, control),
+                false);
         }
     }
     return items;
@@ -2587,14 +2604,24 @@ void append_window_extra_files(TextProject& project,
                                const model::ProgramSegment& program_model,
                                const EmitTxtOptions& options,
                                Renderer& renderer) {
+    const bool stage_trace = common::stage_trace_enabled();
     // ---- 窗口/*.form.json（W26a） ----
     if (options.windows != nullptr) {
         // 非严格 e2t：一次性（批量）子进程探测属性值。严格回环仍只写
         // `扩展数据`，不启动探测。
         std::unique_ptr<WindowPropertyProbe> probe;
         if (!options.strict) {
+            auto trace_clock = common::StageClock::now();
             std::vector<ProbeItem> probe_items =
                 collect_window_probe_items(*options.windows, program_model);
+            if (stage_trace) {
+                const auto now = common::StageClock::now();
+                std::fprintf(stderr,
+                             "emit.window.collect_items=%.3fms items=%zu\n",
+                             common::stage_ms(trace_clock, now),
+                             probe_items.size());
+                trace_clock = now;
+            }
             if (!probe_items.empty()) {
                 probe = std::make_unique<WindowPropertyProbe>();
                 std::string probe_error;
@@ -2610,19 +2637,51 @@ void append_window_extra_files(TextProject& project,
                     if (!project.warning.empty()) project.warning += "; ";
                     project.warning += probe_error;
                 }
+                if (stage_trace) {
+                    const auto now = common::StageClock::now();
+                    std::fprintf(stderr, "emit.window.probe=%.3fms ok=%d\n",
+                                 common::stage_ms(trace_clock, now),
+                                 probe != nullptr ? 1 : 0);
+                    trace_clock = now;
+                }
             }
         }
-        EmitFormRenderNames form_names(renderer, probe.get());
+        EmitFormRenderNames form_names(renderer, probe.get(), program_model);
         const model::WindowSet& window_set = *options.windows;
+        double render_total_ms = 0.0;
+        double json_total_ms = 0.0;
         for (std::size_t wi = 0; wi < window_set.windows.size(); ++wi) {
             const model::WindowModel& window = window_set.windows[wi];
+            const auto render_start = common::StageClock::now();
             const Value form = render_window_form(
                 window, window_set, wi, program_model, form_names,
                 options.source_size, options.events, !options.strict);
+            const auto render_end = common::StageClock::now();
+            const std::string serialized = common::json::serialize(form, 4);
+            const std::string crlf = to_crlf(serialized);
+            const auto json_end = common::StageClock::now();
             TextFile file;
             file.path = "窗口/" + safe_name(window.name, "窗口") + ".form.json";
-            file.bytes = with_bom(to_crlf(common::json::serialize(form, 4)));
+            file.bytes = with_bom(crlf);
+            if (stage_trace) {
+                const double render_ms =
+                    common::stage_ms(render_start, render_end);
+                const double json_ms =
+                    common::stage_ms(render_end, json_end);
+                render_total_ms += render_ms;
+                json_total_ms += json_ms;
+                std::fprintf(
+                    stderr,
+                    "emit.window.form wi=%zu render=%.3fms json=%.3fms "
+                    "bytes=%zu\n",
+                    wi, render_ms, json_ms, file.bytes.size());
+            }
             project.files.push_back(std::move(file));
+        }
+        if (stage_trace) {
+            std::fprintf(stderr,
+                         "emit.window.forms.total render=%.3fms json=%.3fms\n",
+                         render_total_ms, json_total_ms);
         }
         // 窗口声明资源文件：`资源/窗口资源/<id><ext>`，平铺；不写
         // 资源.desc.json、不生成 `.常量`。父目录由 CLI 写出逻辑创建。
@@ -2670,29 +2729,62 @@ common::Result<TextProject> emit_txt(
     const ast::Program& program, const model::ProgramSegment& program_model,
     const model::ResourceSegment& resource_model,
     const EmitTxtOptions& options) {
+    const bool stage_trace = common::stage_trace_enabled();
+    auto trace_clock = common::StageClock::now();
+    const auto trace_mark = [&](const char* name) {
+        if (!stage_trace) return;
+        const auto now = common::StageClock::now();
+        std::fprintf(stderr, "emit.%s=%.3fms\n", name,
+                     common::stage_ms(trace_clock, now));
+        trace_clock = now;
+    };
     TextProject project;
     LibMetadataSet libmeta;
-    (void)libmeta.load("krnln", options.project_dir);
-    for (const model::SupportLib& library : program_model.support_libs) {
-        if (library.short_name.empty()) continue;
-        (void)libmeta.load(library.short_name, options.project_dir);
+    {
+        auto lib_clock = common::StageClock::now();
+        (void)libmeta.load("krnln", options.project_dir);
+        if (stage_trace) {
+            const auto now = common::StageClock::now();
+            std::fprintf(stderr, "emit.libmeta name=krnln ms=%.3f\n",
+                         common::stage_ms(lib_clock, now));
+            lib_clock = now;
+        }
+        for (const model::SupportLib& library : program_model.support_libs) {
+            if (library.short_name.empty()) continue;
+            (void)libmeta.load(library.short_name, options.project_dir);
+            if (stage_trace) {
+                const auto now = common::StageClock::now();
+                std::fprintf(stderr, "emit.libmeta name=%s ms=%.3f\n",
+                             library.short_name.c_str(),
+                             common::stage_ms(lib_clock, now));
+                lib_clock = now;
+            }
+        }
     }
     if (!libmeta.warning.empty()) project.warning = libmeta.warning;
+    trace_mark("libmeta");
 
     Renderer renderer(program, program_model, options, libmeta);
+    trace_mark("renderer_ctor");
 
     append_config_file(project, program, program_model, options);
+    trace_mark("config");
 
     std::vector<ResourceEntry> resources;
     std::unordered_map<std::string, std::size_t> resource_index;
     append_constants_file(project, program, options, resources,
                           resource_index, renderer);
+    trace_mark("constants");
     append_resource_files(project, resources);
+    trace_mark("resources");
     append_declaration_files(project, program, program_model, options,
                              renderer);
+    trace_mark("declarations");
     append_code_files(project, program, program_model, options, renderer);
+    trace_mark("code");
     append_window_extra_files(project, program, program_model, options,
                               renderer);
+    trace_mark("window_extra");
     return project;
 }
 

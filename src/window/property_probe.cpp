@@ -17,6 +17,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <chrono>
 #include <csetjmp>
 #include <cstddef>
 #include <cstring>
@@ -33,7 +34,8 @@ namespace ecxx::window {
 // 64 位构建无法在进程内加载 PE32 支持库；不编译 32 位实现（其结构/函数
 // 指针偏移只在 x86 成立）。
 common::Result<std::vector<ProbedProperty>> probe_read(
-    std::string_view, std::uint32_t, std::span<const std::uint8_t>) {
+    std::string_view, std::uint32_t, std::span<const std::uint8_t>,
+    ProbeTiming*, ProbeReadBlock*) {
     return common::Status::failure(
         "ecxx 当前为 64 位构建，无法在进程内加载 32 位 .fne；请使用 "
         "scripts/build.ps1 -Arch x86 重新构建");
@@ -41,7 +43,7 @@ common::Result<std::vector<ProbedProperty>> probe_read(
 
 common::Result<std::vector<std::uint8_t>> probe_write(
     std::string_view, std::uint32_t, std::span<const std::uint8_t>,
-    std::span<const PropertyUpdate>) {
+    std::span<const PropertyUpdate>, ProbeTiming*) {
     return common::Status::failure(
         "ecxx 当前为 64 位构建，无法在进程内加载 32 位 .fne；请使用 "
         "scripts/build.ps1 -Arch x86 重新构建");
@@ -353,6 +355,9 @@ struct LoadedType {
 
 std::mutex g_probe_mutex;  // 串行化单元创建/读写/销毁；保护 g_cache
 std::unordered_map<std::string, LoadedType> g_type_cache;
+// 短名|type_index → 已加载类型（命中时跳过 locate_library 目录扫描）。
+// 指向 g_type_cache 元素；unordered_map rehash 不失效元素指针。
+std::unordered_map<std::string, const LoadedType*> g_type_lookup;
 
 std::string ascii_lower_copy(std::string_view text) {
     std::string out(text);
@@ -373,6 +378,11 @@ common::Result<const LoadedType*> load_type_locked(
     }
     const std::uint32_t type_index = ordinal - 1u;
 
+    const std::string lookup_key =
+        ascii_lower_copy(lib_short_name) + "|" + std::to_string(type_index);
+    const auto lookup_hit = g_type_lookup.find(lookup_key);
+    if (lookup_hit != g_type_lookup.end()) return lookup_hit->second;
+
     auto located = libmeta::locate_library(lib_short_name);
     if (!located.ok()) return located.status();
     const std::string path = located.take();
@@ -380,7 +390,10 @@ common::Result<const LoadedType*> load_type_locked(
     const std::string key =
         ascii_lower_copy(path) + "|" + std::to_string(type_index);
     const auto found = g_type_cache.find(key);
-    if (found != g_type_cache.end()) return &found->second;
+    if (found != g_type_cache.end()) {
+        g_type_lookup.emplace(lookup_key, &found->second);
+        return &found->second;
+    }
 
     auto wide = common::utf8_to_wide(path);
     if (!wide.ok()) {
@@ -476,7 +489,9 @@ common::Result<const LoadedType*> load_type_locked(
     }
     // 模块永不卸载：缓存的原始指针在进程内始终有效（与 reader 一致）。
     const auto inserted = g_type_cache.emplace(key, std::move(entry));
-    return &inserted.first->second;
+    const LoadedType* cached = &inserted.first->second;
+    g_type_lookup.emplace(lookup_key, cached);
+    return cached;
 }
 
 // ---------- 宿主窗口 ----------
@@ -785,13 +800,27 @@ common::Status verify_update(const PropertyUpdate& update,
 
 }  // namespace
 
+namespace {
+using TraceClock = std::chrono::steady_clock;
+double trace_ms(TraceClock::time_point from, TraceClock::time_point to) {
+    return std::chrono::duration<double, std::milli>(to - from).count();
+}
+}  // namespace
+
 common::Result<std::vector<ProbedProperty>> probe_read(
     std::string_view lib_short_name, std::uint32_t type_code,
-    std::span<const std::uint8_t> block) {
+    std::span<const std::uint8_t> block, ProbeTiming* timing,
+    ProbeReadBlock* block_out) {
+    const auto t_start = TraceClock::now();
+    if (timing != nullptr) *timing = ProbeTiming{};
     std::lock_guard<std::mutex> lock(g_probe_mutex);
     auto loaded = load_type_locked(lib_short_name, type_code);
+    if (timing != nullptr) {
+        timing->load_type_ms = trace_ms(t_start, TraceClock::now());
+    }
     if (!loaded.ok()) return loaded.status();
     const LoadedType& type = *loaded.value();
+    const auto t_after_load = TraceClock::now();
 
     auto iface_result = fetch_interfaces(type);
     if (!iface_result.ok()) return iface_result.status();
@@ -802,6 +831,9 @@ common::Result<std::vector<ProbedProperty>> probe_read(
     }
 
     auto created = create_unit(iface, block);
+    if (timing != nullptr) {
+        timing->create_unit_ms = trace_ms(t_after_load, TraceClock::now());
+    }
     if (!created.ok()) return created.status();
     UnitHandle handle;
     handle.unit = created.take();
@@ -815,6 +847,7 @@ common::Result<std::vector<ProbedProperty>> probe_read(
         if (type_specific < 0) type_specific = 0;
     }
 
+    const auto t_props_start = TraceClock::now();
     std::vector<ProbedProperty> result;
     result.reserve(static_cast<std::size_t>(type_specific));
     for (std::int32_t index = 0; index < type_specific; ++index) {
@@ -850,17 +883,52 @@ common::Result<std::vector<ProbedProperty>> probe_read(
         result.push_back(ProbedProperty{
             static_cast<std::uint32_t>(index), std::move(interpreted)});
     }
+    if (timing != nullptr) {
+        timing->props_ms = trace_ms(t_props_start, TraceClock::now());
+    }
+    if (block_out != nullptr) {
+        const auto t_block_start = TraceClock::now();
+        *block_out = ProbeReadBlock{};
+        if (iface.get_all != nullptr) {
+            auto block_result = get_all_property_data(iface, handle.unit);
+            if (block_result.ok()) {
+                block_out->ok = true;
+                block_out->bytes = block_result.take();
+            }
+        }
+        if (timing != nullptr) {
+            timing->get_all_ms = trace_ms(t_block_start, TraceClock::now());
+        }
+    }
+    {
+        const auto t_destroy_start = TraceClock::now();
+        destroy_unit(handle.unit);
+        handle.unit = 0;
+        if (timing != nullptr) {
+            timing->destroy_ms =
+                trace_ms(t_destroy_start, TraceClock::now());
+        }
+    }
+    if (timing != nullptr) {
+        timing->total_ms = trace_ms(t_start, TraceClock::now());
+    }
     return result;
 }
 
 common::Result<std::vector<std::uint8_t>> probe_write(
     std::string_view lib_short_name, std::uint32_t type_code,
     std::span<const std::uint8_t> base_block,
-    std::span<const PropertyUpdate> updates) {
+    std::span<const PropertyUpdate> updates, ProbeTiming* timing) {
+    const auto t_start = TraceClock::now();
+    if (timing != nullptr) *timing = ProbeTiming{};
     std::lock_guard<std::mutex> lock(g_probe_mutex);
     auto loaded = load_type_locked(lib_short_name, type_code);
+    if (timing != nullptr) {
+        timing->load_type_ms = trace_ms(t_start, TraceClock::now());
+    }
     if (!loaded.ok()) return loaded.status();
     const LoadedType& type = *loaded.value();
+    const auto t_after_load = TraceClock::now();
 
     auto iface_result = fetch_interfaces(type);
     if (!iface_result.ok()) return iface_result.status();
@@ -873,6 +941,9 @@ common::Result<std::vector<std::uint8_t>> probe_write(
     }
 
     auto created = create_unit(iface, base_block);
+    if (timing != nullptr) {
+        timing->create_unit_ms = trace_ms(t_after_load, TraceClock::now());
+    }
     if (!created.ok()) return created.status();
     UnitHandle handle;
     handle.unit = created.take();
@@ -885,6 +956,7 @@ common::Result<std::vector<std::uint8_t>> probe_write(
         if (type_specific < 0) type_specific = 0;
     }
 
+    const auto t_updates_start = TraceClock::now();
     if (!updates.empty() && iface.notify == nullptr) {
         return Status::failure("类型缺少 ITF_NOTIFY_PROPERTY_CHANGED(4)");
     }
@@ -936,8 +1008,27 @@ common::Result<std::vector<std::uint8_t>> probe_write(
                                    "）");
         }
     }
-
-    return get_all_property_data(iface, handle.unit);
+    if (timing != nullptr) {
+        timing->props_ms = trace_ms(t_updates_start, TraceClock::now());
+    }
+    const auto t_get_all_start = TraceClock::now();
+    auto result = get_all_property_data(iface, handle.unit);
+    if (timing != nullptr) {
+        timing->get_all_ms = trace_ms(t_get_all_start, TraceClock::now());
+    }
+    {
+        const auto t_destroy_start = TraceClock::now();
+        destroy_unit(handle.unit);
+        handle.unit = 0;
+        if (timing != nullptr) {
+            timing->destroy_ms =
+                trace_ms(t_destroy_start, TraceClock::now());
+        }
+    }
+    if (timing != nullptr) {
+        timing->total_ms = trace_ms(t_start, TraceClock::now());
+    }
+    return result;
 }
 
 bool probe_loader_exit_unsafe() noexcept {

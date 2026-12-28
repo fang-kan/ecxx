@@ -84,6 +84,12 @@ struct FormRenderNames {
         (void)reference;
         return false;
     }
+    // 可选：模型方法 TAG→名（仅非空名）共享表。非空时多个窗口复用同一张表；
+    // 默认 nullptr 时各窗口自行从 program_model 构建（原有语义）。
+    virtual const std::unordered_map<std::uint32_t, std::string>*
+    method_names_map() const {
+        return nullptr;
+    }
 };
 
 // e2t 窗口图片外置登记（P0，见 docs/reference/form-image-externalization.md）：

@@ -7,6 +7,7 @@
 
 #include "ast/ast.h"
 #include "common/json.h"
+#include "common/stage_trace.h"
 #include "libmeta/view.h"
 #include "model/program_segment.h"
 #include "model/resource_segment.h"
@@ -14,6 +15,7 @@
 #include "text/stmt_preorder.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <span>
 #include <string>
 #include <string_view>
@@ -86,10 +88,22 @@ public:
           program_model_(program_model),
           options_(options),
           libmeta_(libmeta) {
+        const bool trace = common::stage_trace_enabled();
+        auto trace_clock = common::StageClock::now();
+        const auto trace_mark = [&](const char* name) {
+            if (!trace) return;
+            const auto now = common::StageClock::now();
+            std::fprintf(stderr, "emit.renderer.%s=%.3fms\n", name,
+                         common::stage_ms(trace_clock, now));
+            trace_clock = now;
+        };
         build_name_tables();
+        trace_mark("name_tables");
         if (!options_.strict) {
             build_synthetic_names();
+            trace_mark("synthetic_names");
             apply_synthetic_names();
+            trace_mark("apply_synthetic");
         }
     }
 

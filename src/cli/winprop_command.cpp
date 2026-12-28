@@ -12,8 +12,10 @@
 //   write 响应: [{ok,block_hex|error}, ...]
 #include "cli/cli_internal.h"
 
+#include "common/stage_trace.h"
 #include "window/property_probe.h"
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -166,15 +168,35 @@ Value error_response(std::string message) {
     return object;
 }
 
-Value handle_read_request(const Value& request) {
+Value handle_read_request(const Value& request,
+                          window::ProbeTiming* timing = nullptr) {
     auto target = request_target(request);
     if (!target.ok()) return error_response(target.status().to_string());
     auto block = request_block(request, "block_hex");
     if (!block.ok()) return error_response(block.status().to_string());
+    const Value* with_block_value = request.find("with_block");
+    const bool with_block = with_block_value != nullptr &&
+                            with_block_value->is_bool() &&
+                            with_block_value->as_bool();
+    window::ProbeReadBlock block_result;
     auto result = window::probe_read(
         target.value().first, target.value().second,
-        std::span<const std::uint8_t>(block.value()));
-    if (!result.ok()) return error_response(result.status().to_string());
+        std::span<const std::uint8_t>(block.value()), timing,
+        with_block ? &block_result : nullptr);
+    if (!result.ok()) {
+        Value object = error_response(result.status().to_string());
+        if (with_block) {
+            // 读属性失败时默认块仍可独立导出（与原先独立默认块 write
+            // 子进程语义一致）：退化为空 base 无更新的 GetAllPropertyData。
+            auto fallback = window::probe_write(
+                target.value().first, target.value().second, {}, {});
+            if (fallback.ok()) {
+                object.set("block_hex",
+                           Value::string(encode_hex(fallback.value())));
+            }
+        }
+        return object;
+    }
     Value object = Value::object();
     object.set("ok", Value::boolean(true));
     Value properties = Value::array();
@@ -182,6 +204,9 @@ Value handle_read_request(const Value& request) {
         properties.push(probed_value_json(property));
     }
     object.set("properties", std::move(properties));
+    if (with_block && block_result.ok) {
+        object.set("block_hex", Value::string(encode_hex(block_result.bytes)));
+    }
     return object;
 }
 
@@ -264,7 +289,8 @@ common::Result<PropertyUpdate> parse_update(const Value& update,
     return parsed;
 }
 
-Value handle_write_request(const Value& request) {
+Value handle_write_request(const Value& request,
+                           window::ProbeTiming* timing = nullptr) {
     auto target = request_target(request);
     if (!target.ok()) return error_response(target.status().to_string());
     auto base = request_block(request, "base_hex");
@@ -282,7 +308,7 @@ Value handle_write_request(const Value& request) {
     }
     auto result = window::probe_write(
         target.value().first, target.value().second,
-        std::span<const std::uint8_t>(base.value()), updates);
+        std::span<const std::uint8_t>(base.value()), updates, timing);
     if (!result.ok()) return error_response(result.status().to_string());
     Value object = Value::object();
     object.set("ok", Value::boolean(true));
@@ -301,6 +327,9 @@ int run_winprop(std::ostream& out, std::ostream& err,
         err << "ecxx __winprop: 未知模式 " << mode << "\n" << kUsage;
         return 2;
     }
+    const bool trace = common::stage_trace_enabled();
+    using TraceClock = std::chrono::steady_clock;
+    const auto trace_start = TraceClock::now();
     auto file = common::read_all(args[1]);
     if (!file.ok()) {
         err << "ecxx __winprop: 读取请求失败: " << file.status().to_string()
@@ -319,16 +348,51 @@ int run_winprop(std::ostream& out, std::ostream& err,
         err << "ecxx __winprop: 请求必须是 JSON 数组\n";
         return 1;
     }
+    const auto trace_parsed = TraceClock::now();
     Value response = Value::array();
+    std::size_t request_index = 0;
     for (const Value& request : parsed.value().items()) {
         if (!request.is_object()) {
             response.push(error_response("请求元素必须是对象"));
+            ++request_index;
             continue;
         }
-        response.push(mode == "read" ? handle_read_request(request)
-                                     : handle_write_request(request));
+        const auto handler_start = TraceClock::now();
+        window::ProbeTiming probe_timing;
+        Value entry =
+            mode == "read"
+                ? handle_read_request(request, trace ? &probe_timing : nullptr)
+                : handle_write_request(request, trace ? &probe_timing : nullptr);
+        const auto handler_end = TraceClock::now();
+        if (trace && entry.is_object()) {
+            Value timing = Value::object();
+            timing.set(
+                "winprop_handler_ms",
+                Value::number(common::stage_ms(handler_start, handler_end)));
+            if (request_index == 0) {
+                timing.set(
+                    "winprop_parse_req_ms",
+                    Value::number(common::stage_ms(trace_start, trace_parsed)));
+            }
+            timing.set("probe_load_type_ms",
+                       Value::number(probe_timing.load_type_ms));
+            timing.set("probe_create_unit_ms",
+                       Value::number(probe_timing.create_unit_ms));
+            timing.set("probe_props_ms",
+                       Value::number(probe_timing.props_ms));
+            timing.set("probe_get_all_ms",
+                       Value::number(probe_timing.get_all_ms));
+            timing.set("probe_destroy_ms",
+                       Value::number(probe_timing.destroy_ms));
+            timing.set("probe_total_ms",
+                       Value::number(probe_timing.total_ms));
+            entry.set("timing", std::move(timing));
+        }
+        response.push(std::move(entry));
+        ++request_index;
     }
-    const std::string serialized = common::json::serialize(response, 2);
+    // 紧凑 JSON：父进程只解析结构；避免 2MB 响应里的大量缩进空白。
+    const std::string serialized = common::json::serialize(response, 0);
     const std::span<const std::uint8_t> bytes(
         reinterpret_cast<const std::uint8_t*>(serialized.data()),
         serialized.size());

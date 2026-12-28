@@ -57,8 +57,28 @@ struct LibMetadata {
                                           std::uint32_t property_index) const;
 };
 
+// 透明哈希/相等：支持按 string_view 查 libs，避免高频 find 构造临时 string。
+struct LibNameHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view name) const noexcept {
+        return std::hash<std::string_view>{}(name);
+    }
+    std::size_t operator()(const std::string& name) const noexcept {
+        return operator()(std::string_view(name));
+    }
+};
+
+struct LibNameEqual {
+    using is_transparent = void;
+    bool operator()(std::string_view left, std::string_view right)
+        const noexcept {
+        return left == right;
+    }
+};
+
 struct LibMetadataSet {
-    std::unordered_map<std::string, LibMetadata> libs;
+    std::unordered_map<std::string, LibMetadata, LibNameHash, LibNameEqual>
+        libs;
     std::string warning;   // 所有加载失败的汇总；空表示全部成功
     std::size_t loaded = 0;
     std::size_t missing = 0;

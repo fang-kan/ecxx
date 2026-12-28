@@ -92,11 +92,29 @@ struct PropertyUpdate {
     std::vector<std::uint8_t> bytes;
 };
 
+// 读/写内部分项计时（毫秒；仅在调用方传入非空指针时测量，调试用）。
+struct ProbeTiming {
+    double load_type_ms = 0.0;
+    double create_unit_ms = 0.0;
+    double props_ms = 0.0;
+    double get_all_ms = 0.0;
+    double destroy_ms = 0.0;
+    double total_ms = 0.0;
+};
+
+// probe_read 可选同单元导出当前属性块（空 base 默认块用）：读取属性后在
+// 销毁单元前调用 GetAllPropertyData。ok=false 表示库无接口或导出失败。
+struct ProbeReadBlock {
+    bool ok = false;
+    std::vector<std::uint8_t> bytes;
+};
+
 // 读：把 block（0x400 条目原始扩展数据，可为空）交给库建单元，按属性表
 // 读出全部类型专属属性。成功时按 property_index 升序返回。
 common::Result<std::vector<ProbedProperty>> probe_read(
     std::string_view lib_short_name, std::uint32_t type_code,
-    std::span<const std::uint8_t> block);
+    std::span<const std::uint8_t> block, ProbeTiming* timing = nullptr,
+    ProbeReadBlock* block_out = nullptr);
 
 // 写：以 base_block（可为空）建单元，按 updates 调 NotifyPropertyChanged，
 // 再 GetAllPropertyData 导出新的属性块。写入后逐项 GetPropertyData 读回校验，
@@ -104,7 +122,7 @@ common::Result<std::vector<ProbedProperty>> probe_read(
 common::Result<std::vector<std::uint8_t>> probe_write(
     std::string_view lib_short_name, std::uint32_t type_code,
     std::span<const std::uint8_t> base_block,
-    std::span<const PropertyUpdate> updates);
+    std::span<const PropertyUpdate> updates, ProbeTiming* timing = nullptr);
 
 // 最近一次库加载是否触发 ERROR_DLL_INIT_FAILED（或 NTSTATUS 形态异常）。
 // 为真时调用方必须在刷新输出后用 TerminateProcess 结束进程，跳过 CRT/

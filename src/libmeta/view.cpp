@@ -142,12 +142,12 @@ bool LibMetadataSet::load(std::string_view short_name,
 }
 
 const LibMetadata* LibMetadataSet::find(std::string_view short_name) const {
-    const auto found = libs.find(std::string(short_name));
+    const auto found = libs.find(short_name);
     return found == libs.end() ? nullptr : &found->second;
 }
 
 LibMetadata* LibMetadataSet::find(std::string_view short_name) {
-    const auto found = libs.find(std::string(short_name));
+    const auto found = libs.find(short_name);
     return found == libs.end() ? nullptr : &found->second;
 }
 

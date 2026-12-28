@@ -973,7 +973,11 @@ struct LocalUseScan {
 };
 // `scan` 为空时保持旧行为（全部局部建槽），供直接调用 build_layout 的
 // 单元测试/诊断入口使用；正式发射路径必须传入预扫描结果。
-common::Status build_layout(Context& ctx, const LocalUseScan* scan = nullptr);
+// `inline_machine_code_hint` 非空时复用调用方已算好的 `置入代码` 判定，
+// 避免同一方法重复遍历。
+common::Status build_layout(
+    Context& ctx, const LocalUseScan* scan = nullptr,
+    const bool* inline_machine_code_hint = nullptr);
 std::uint32_t link_image_cleanup_bytes(Context& ctx,
                                        const ast::Method& method,
                                        bool class_method);

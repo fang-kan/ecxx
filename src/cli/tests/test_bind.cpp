@@ -16031,6 +16031,118 @@ Status test_e_module_assembly_bad_tag_reports() {
     return {};
 }
 
+// 2026-12-28：导入模块方法体是预编译代码，不属于消费者源码。exe 通路
+// （check_returns_with_libraries）此前未像 check 那样把 imported_method_tags
+// 从可达集合剔除，导致模块方法体内类型错误（如逻辑型局部被赋整数）在消费者
+// 编译时报 ECL_10044；普通用户代码仍必须报。
+Status test_imported_method_body_not_type_checked() {
+    const auto build = [](ast::Program& program) {
+        C26AstHelpers ast(program);
+        ast::AstBuilder& builder = ast.builder;
+        program.libraries.push_back(builder.intern("krnln"));
+        const ast::StringId lb_name = builder.intern("lb");
+        ast::VarDecl lb;
+        lb.name = lb_name;
+        lb.tag = 0x25000001u;
+        lb.type = bind::kTypeBool;
+        program.vars.push_back(lb);
+        ast::Assembly main;
+        main.name = builder.intern("main");
+        main.tag = 0x09000001u;
+        main.methods = ast::Range{0, 2};
+        program.assemblies.push_back(main);
+
+        // 模块方法体：逻辑型局部 ← 整数型字面量（若被检查即 10044）。
+        ast::Ref lb_ref;
+        lb_ref.kind = ast::RefKind::Variable;
+        lb_ref.tag = lb.tag;
+        lb_ref.bound = 1;
+        lb_ref.name = lb_name;
+        const ast::RefId lb_ref_id = builder.add_ref(lb_ref);
+        ast::Expr lb_expr;
+        lb_expr.kind = ast::ExprKind::RefExpr;
+        lb_expr.ref = lb_ref_id;
+        const ast::ExprId lb_expr_id = builder.add_expr(lb_expr);
+        ast::Expr one;
+        one.kind = ast::ExprKind::Literal;
+        one.lit_kind = static_cast<std::uint8_t>(ast::LitKind::Int);
+        one.value = 1;
+        const ast::ExprId one_id = builder.add_expr(one);
+        ast::Stmt assign;
+        assign.kind = ast::StmtKind::Assign;
+        assign.expr_a = lb_expr_id;
+        assign.expr_b = one_id;
+        const ast::StmtId assign_id = builder.add_stmt(assign);
+        ast::Method imported;
+        imported.name = builder.intern("模块方法");
+        imported.tag = 0x04000002u;
+        imported.owner = 0x09000001u;
+        imported.ret_type = bind::kTypeInt;
+        imported.locals = ast::Range{0, 1};
+        imported.body = ast.block({assign_id, ast.int_return()});
+        program.methods.push_back(imported);
+
+        // 消费者启动方法调用该模块方法，使其进入可达集合。
+        ast::Ref call_ref;
+        call_ref.kind = ast::RefKind::Method;
+        call_ref.lib = 0xFFFEu;
+        call_ref.tag = imported.tag;
+        call_ref.bound = 1;
+        call_ref.name = imported.name;
+        const ast::RefId call_ref_id = builder.add_ref(call_ref);
+        ast::Stmt call;
+        call.kind = ast::StmtKind::CallStmt;
+        call.ref = call_ref_id;
+        const ast::StmtId call_id = builder.add_stmt(call);
+        ast::Method startup;
+        startup.name = builder.intern("_启动子程序");
+        startup.tag = 0x04000001u;
+        startup.owner = 0x09000001u;
+        startup.ret_type = bind::kTypeInt;
+        startup.body = ast.block({call_id, ast.int_return()});
+        program.methods.push_back(startup);
+    };
+
+    // 导入方法：check 与 exe 通路都不报 10044。
+    {
+        ast::Program program;
+        build(program);
+        bind::BindOptions options;
+        options.source_name = "imported_method_body.e";
+        options.imported_method_tags = {0x04000002u};
+        auto checked = bind::check_bound_program(program, options);
+        if (!checked.ok()) {
+            return fail("imported_method_body check: " +
+                        checked.status().to_string());
+        }
+        if (checked.value().count("ECL_10044") != 0) {
+            return fail("imported_method_body check: 导入方法不应报 10044: " +
+                        c26_detail(checked.value()));
+        }
+        bind::BindResult exe_checked;
+        bind::check_returns_with_libraries(program, options, exe_checked);
+        if (exe_checked.count("ECL_10044") != 0 ||
+            exe_checked.stats.errors != 0) {
+            return fail("imported_method_body exe: 导入方法不应报 10044: " +
+                        c26_detail(exe_checked));
+        }
+    }
+    // 对照：同一方法不是导入方法时（普通用户代码），10044 照常报。
+    {
+        ast::Program program;
+        build(program);
+        bind::BindOptions options;
+        options.source_name = "user_method_body.e";
+        bind::BindResult exe_checked;
+        bind::check_returns_with_libraries(program, options, exe_checked);
+        if (exe_checked.count("ECL_10044") != 1) {
+            return fail("user_method_body exe: 普通方法应报 1×10044: " +
+                        c26_detail(exe_checked));
+        }
+    }
+    return {};
+}
+
 constexpr TestCase kW10DTests[] = {
     // t2e 模块裁剪：多模块平坦程序集各自保留 / 窗口成员 TAG 登记。
     {"t2e_prune_multi_flat_assemblies", TestGroup::kAst,
@@ -16440,6 +16552,10 @@ constexpr TestCase kW10DTests[] = {
      &test_e_module_assembly_duplicate_loose},
     {"e_module_assembly_bad_tag_reports", TestGroup::kEmit,
      &test_e_module_assembly_bad_tag_reports},
+    // 2026-12-28：导入模块方法体预编译，不参与消费者类型检查（check/exe
+    // 同口径）；普通用户方法 10044 不受影响。
+    {"imported_method_body_not_type_checked", TestGroup::kEmit,
+     &test_imported_method_body_not_type_checked},
 };
 
 void RegisterBindTests(TestRegistry& registry) {

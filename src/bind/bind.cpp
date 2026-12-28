@@ -151,9 +151,11 @@ common::Result<BindResult> bind_program(ast::Program& program,
         options.imported_method_tags.end());
     // B100 Q3：`&方法` 目标也是编译根（ECL 检查其方法体），把它并入共享
     // 可达集合：run_call_checker 与 check_returns 都以 `&` 目标为根。
-    const std::vector<std::uint8_t> reachable = method_reachability_with_subptr(
-        program, compute_reachable_methods(program, return_options),
-        &imported_method_tags);
+    std::vector<std::uint8_t> reachable =
+        compute_reachable_methods(program, return_options);
+    clear_imported_reachable(program, options, reachable);
+    reachable = method_reachability_with_subptr(program, reachable,
+                                                &imported_method_tags);
     return_options.reachable = &reachable;
 
     // C97-1 / B98：文本/exe/check 通路同口径拒绝 `&方法` 目标形参

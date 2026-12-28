@@ -2001,6 +2001,14 @@ std::vector<std::uint8_t> method_reachability_with_subptr(
     const ast::Program& program, const std::vector<std::uint8_t>& base,
     const std::unordered_set<std::uint32_t>* skip_method_tags);
 
+// 导入模块方法体由模块 `.ec` 预编译，不属于消费者源码，不参与消费者
+// 类型检查（check/exe/txt 同口径）：从可达集合中清除 imported_method_tags
+// 对应的方法，避免模块体里的悬空 TAG/局部引用在消费者变量空间误解析后
+// 报出 ECL 不存在的 10044 等诊断。
+void clear_imported_reachable(const ast::Program& program,
+                              const BindOptions& options,
+                              std::vector<std::uint8_t>& reachable);
+
 void check_dll_component_params(
     const ast::Program& program, const Symbols& symbols,
     const BindOptions& options,
