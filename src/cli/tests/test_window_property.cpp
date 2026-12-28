@@ -13,6 +13,7 @@
 #include "text/form_list_values.h"
 #include "text/form_render.h"
 #include "text/iext3_pages.h"
+#include "text/iext_listview_cols.h"
 #include "text/resource_manifest.h"
 #include "text/window_property_probe_client.h"
 #include "window/property_probe.h"
@@ -3417,6 +3418,794 @@ Status test_iext3_pages_render() {
         bad_props != nullptr ? bad_props->find("子夹管理") : nullptr;
     if (bad_items == nullptr || !bad_items->is_string()) {
         return fail("iext3 render: 解码失败应回退 hex");
+    }
+    return {};
+}
+
+// ---------- iext 超级列表框 `报表列`（UD1024）设计期列 ----------
+
+namespace {
+
+// V1：接单系统真实 223B / 10 列。
+constexpr std::string_view kIextLvV1Hex =
+    "00FFFFFFFF0000000032000000D0F2BAC50000FFFFFFFF00000000D2000000"
+    "B9ABCBBEC3FBB3C60000FFFFFFFF000000006E000000D5CBBAC50000FFFFFFFF"
+    "0000000000000000C3DCC2EB0000FFFFFFFF0000000000000000D7D4B6AFC2EB"
+    "B7C55FB4FAC2EB0000FFFFFFFF0000000000000000C3ABD6D8B2EED6B55FB4FA"
+    "C2EB0000FFFFFFFF000000008C000000D7D4B6AFC2EBB7C50000FFFFFFFF0000"
+    "000046000000C3ABD6D8B2EED6B50000FFFFFFFF0000000046000000D1D3CAB1"
+    "B5C8B4FD0000FFFFFFFF0000000000000000D1D3CAB1B5C8B4FD5FB4FAC2EB00";
+
+// V2：其他杂项模块真实 180B / 9 列（最后两列对齐=1）。
+constexpr std::string_view kIextLvV2Hex =
+    "00FFFFFFFF0000000096000000D4C6B1E0BAC50000FFFFFFFF00000000C800"
+    "0000D6F7CCE20000FFFFFFFF0000000078000000BFCDBBA7B9ABCBBE0000FFFF"
+    "FFFF000000003C000000B2D9D7F7D4B10000FFFFFFFF0000000082000000B7A2"
+    "BCFECAB1BCE40000FFFFFFFF000000008C000000CCE1B5A5BAC50000FFFFFFFF"
+    "0000000091000000CAD5B7A2BBF5C8CB0000FFFFFFFF0100000032000000BCFE"
+    "CAFD0000FFFFFFFF0100000032000000C3ABD6D800";
+
+// V3：动态探针全字段 78B / 5 列（含空标题、对齐=3、图片索引 5/7/0）。
+constexpr std::string_view kIextLvV3Hex =
+    "00FFFFFFFF000000006F000000414100010500000001000000DE000000424200"
+    "0007000000020000004D01000043430001FFFFFFFF03000000BC010000444400"
+    "0000000000010000003700000000";
+
+// V6：ListView 默认块 124B。
+constexpr std::string_view kIextLvDefaultBlockHex =
+    "010000000100000000000000FFFFFF00FFFFFF00000000000000000001000000"
+    "0100000000000000010000000000000000000000000000000000000001000000"
+    "01000000010000000000000000000000000000000000000001000000FFFFFFFF"
+    "00000000000000000000000000000000000000000000000000000000";
+
+// V6：接单系统真实 ListView 属性块 347B（含 V1 223B）。
+constexpr std::string_view kIextLvRealBlockHex =
+    "010000000100000000000000FFFFFF00FFFFFF00030000000000000001000000"
+    "0100000000000000000000000100000001000000000000000000000001000000"
+    "01000000010000000000000000000000000000000000000001000000FFFFFFFF"
+    "00000000000000000000000000000000DF00000000FFFFFFFF00000000320000"
+    "00D0F2BAC50000FFFFFFFF00000000D2000000B9ABCBBEC3FBB3C60000FFFFFF"
+    "FF000000006E000000D5CBBAC50000FFFFFFFF0000000000000000C3DCC2EB00"
+    "00FFFFFFFF0000000000000000D7D4B6AFC2EBB7C55FB4FAC2EB0000FFFFFFFF"
+    "0000000000000000C3ABD6D8B2EED6B55FB4FAC2EB0000FFFFFFFF000000008C"
+    "000000D7D4B6AFC2EBB7C50000FFFFFFFF0000000046000000C3ABD6D8B2EED6"
+    "B50000FFFFFFFF0000000046000000D1D3CAB1B5C8B4FD0000FFFFFFFF000000"
+    "0000000000D1D3CAB1B5C8B4FD5FB4FAC2EB000000000000000000";
+
+}  // namespace
+
+Status test_iext_listview_cols_codec() {
+    if (!text::is_iext_lib_name("iext") ||
+        !text::is_iext_lib_name("IEXT") ||
+        !text::is_iext_lib_name("iExT") ||
+        text::is_iext_lib_name("iext3") ||
+        text::is_iext_lib_name("egrid") || text::is_iext_lib_name("")) {
+        return fail("iext lv codec: lib 名判定不符");
+    }
+    std::string error;
+    // ---- V1：223B / 10 列 ----
+    const std::vector<std::uint8_t> v1 = wpp_hex(kIextLvV1Hex);
+    if (v1.size() != 223) {
+        return fail("iext lv codec: V1 长度应为 223，实际 " +
+                    std::to_string(v1.size()));
+    }
+    std::vector<text::IExtListViewColumn> cols;
+    if (!text::decode_iext_listview_columns(v1, cols, error)) {
+        return fail("iext lv codec: V1 decode 失败: " + error);
+    }
+    const char* v1_titles[] = {"序号", "公司名称", "账号", "密码",
+                               "自动码放_代码", "毛重差值_代码", "自动码放",
+                               "毛重差值", "延时等待", "延时等待_代码"};
+    const std::int32_t v1_widths[] = {50, 210, 110, 0, 0, 0, 140, 70, 70, 0};
+    if (cols.size() != 10) {
+        return fail("iext lv codec: V1 列数应为 10");
+    }
+    for (std::size_t i = 0; i < cols.size(); ++i) {
+        if (cols[i].title != v1_titles[i] ||
+            cols[i].width != v1_widths[i] || cols[i].align != 0 ||
+            cols[i].image != -1 || cols[i].image_right) {
+            return fail("iext lv codec: V1 第 " + std::to_string(i) +
+                        " 列字段不符");
+        }
+    }
+    if (!text::is_iext_listview_columns(v1, cols, error)) {
+        return fail("iext lv codec: V1 is_... 应为真");
+    }
+    std::vector<std::uint8_t> reencoded;
+    if (!text::encode_iext_listview_columns(cols, reencoded, error) ||
+        reencoded != v1) {
+        return fail("iext lv codec: V1 decode→encode 不逐字节相同");
+    }
+    common::json::Value json;
+    if (!text::iext_listview_columns_bytes_to_json(v1, json, error) ||
+        !json.is_array() || json.items().size() != 10) {
+        return fail("iext lv codec: V1 bytes→json 失败: " + error);
+    }
+    const common::json::Value& first = json.items()[0];
+    if (first.find("标题") == nullptr || first.find("宽度") == nullptr ||
+        first.find("对齐") == nullptr || first.find("图片索引") == nullptr ||
+        first.find("图片居右") == nullptr) {
+        return fail("iext lv codec: V1 列对象未显式输出 5 个字段");
+    }
+    if (first.find("标题")->as_string() != "序号" ||
+        first.find("宽度")->as_int64(0) != 50 ||
+        first.find("对齐")->as_int64(-1) != 0 ||
+        first.find("图片索引")->as_int64(0) != -1 ||
+        !first.find("图片居右")->is_bool() ||
+        first.find("图片居右")->as_bool()) {
+        return fail("iext lv codec: V1 列对象字段值不符");
+    }
+    std::vector<std::uint8_t> from_json;
+    if (!text::iext_listview_columns_json_to_bytes(json, from_json, error) ||
+        from_json != v1) {
+        return fail("iext lv codec: V1 json→bytes 与原始载荷不同");
+    }
+
+    // ---- V2：180B / 9 列（最后两列对齐=1） ----
+    const std::vector<std::uint8_t> v2 = wpp_hex(kIextLvV2Hex);
+    if (v2.size() != 180) {
+        return fail("iext lv codec: V2 长度应为 180，实际 " +
+                    std::to_string(v2.size()));
+    }
+    if (!text::decode_iext_listview_columns(v2, cols, error) ||
+        cols.size() != 9) {
+        return fail("iext lv codec: V2 decode 失败: " + error);
+    }
+    const char* v2_titles[] = {"云编号", "主题", "客户公司", "操作员",
+                               "发件时间", "提单号", "收发货人",
+                               "件数", "毛重"};
+    for (std::size_t i = 0; i < cols.size(); ++i) {
+        const std::int32_t expected_align = i >= 7 ? 1 : 0;
+        if (cols[i].title != v2_titles[i] ||
+            cols[i].align != expected_align || cols[i].image != -1 ||
+            cols[i].image_right) {
+            return fail("iext lv codec: V2 第 " + std::to_string(i) +
+                        " 列字段不符");
+        }
+    }
+    if (!text::encode_iext_listview_columns(cols, reencoded, error) ||
+        reencoded != v2) {
+        return fail("iext lv codec: V2 decode→encode 不逐字节相同");
+    }
+    if (!text::iext_listview_columns_bytes_to_json(v2, json, error) ||
+        json.items().size() != 9 ||
+        json.items()[7].find("对齐")->as_int64(0) != 1 ||
+        json.items()[8].find("对齐")->as_int64(0) != 1 ||
+        json.items()[0].find("对齐")->as_int64(0) != 0) {
+        return fail("iext lv codec: V2 JSON 对齐不符");
+    }
+    if (!text::iext_listview_columns_json_to_bytes(json, from_json, error) ||
+        from_json != v2) {
+        return fail("iext lv codec: V2 json→bytes 不同");
+    }
+
+    // ---- V3：78B / 5 列（空标题、对齐=3、图片索引/居右） ----
+    const std::vector<std::uint8_t> v3 = wpp_hex(kIextLvV3Hex);
+    if (v3.size() != 78) {
+        return fail("iext lv codec: V3 长度应为 78，实际 " +
+                    std::to_string(v3.size()));
+    }
+    if (!text::decode_iext_listview_columns(v3, cols, error) ||
+        cols.size() != 5) {
+        return fail("iext lv codec: V3 decode 失败: " + error);
+    }
+    const char* v3_titles[] = {"AA", "BB", "CC", "DD", ""};
+    const std::int32_t v3_widths[] = {111, 222, 333, 444, 55};
+    const std::int32_t v3_aligns[] = {0, 1, 2, 3, 1};
+    const std::int32_t v3_images[] = {-1, 5, 7, -1, 0};
+    const bool v3_rights[] = {false, true, false, true, false};
+    for (std::size_t i = 0; i < cols.size(); ++i) {
+        if (cols[i].title != v3_titles[i] ||
+            cols[i].width != v3_widths[i] ||
+            cols[i].align != v3_aligns[i] ||
+            cols[i].image != v3_images[i] ||
+            cols[i].image_right != v3_rights[i]) {
+            return fail("iext lv codec: V3 第 " + std::to_string(i) +
+                        " 列字段不符");
+        }
+    }
+    if (!text::encode_iext_listview_columns(cols, reencoded, error) ||
+        reencoded != v3) {
+        return fail("iext lv codec: V3 decode→encode 不逐字节相同");
+    }
+    if (!text::iext_listview_columns_bytes_to_json(v3, json, error) ||
+        json.items().size() != 5 ||
+        json.items()[3].find("对齐")->as_int64(0) != 3 ||
+        json.items()[4].find("标题")->as_string() != "" ||
+        json.items()[1].find("图片索引")->as_int64(0) != 5 ||
+        !json.items()[1].find("图片居右")->as_bool()) {
+        return fail("iext lv codec: V3 JSON 字段不符");
+    }
+    if (!text::iext_listview_columns_json_to_bytes(json, from_json, error) ||
+        from_json != v3) {
+        return fail("iext lv codec: V3 json→bytes 不同");
+    }
+
+    // ---- V4：空载荷 ----
+    std::vector<std::uint8_t> empty;
+    if (!text::decode_iext_listview_columns(empty, cols, error) ||
+        !cols.empty() || !text::is_iext_listview_columns(empty, cols, error)) {
+        return fail("iext lv codec: V4 空载荷应解为 0 列且无损");
+    }
+    if (!text::encode_iext_listview_columns(cols, reencoded, error) ||
+        !reencoded.empty()) {
+        return fail("iext lv codec: V4 空列应编码为 0 字节");
+    }
+    if (!text::iext_listview_columns_bytes_to_json(empty, json, error) ||
+        !json.is_array() || !json.items().empty()) {
+        return fail("iext lv codec: V4 bytes→json 应为空数组");
+    }
+    if (!text::iext_listview_columns_json_to_bytes(
+            common::json::Value::array(), from_json, error) ||
+        !from_json.empty()) {
+        return fail("iext lv codec: V4 空数组应编码为 0 字节");
+    }
+
+    // ---- V5：回退向量 ----
+    const std::string_view bad_list[] = {
+        "02FFFFFFFF0000000032000000C5C500",      // flag=2
+        "00FFFFFFFF00000000320000008100",        // 非法 GBK
+        "00FFFFFFFF0000000032000000C5C50000",    // 尾随 0x00
+        "00FFFFFFFF00000000",                    // 头不足 13B
+    };
+    for (const std::string_view bad_hex : bad_list) {
+        const std::vector<std::uint8_t> bad = wpp_hex(bad_hex);
+        if (text::is_iext_listview_columns(bad, cols, error)) {
+            return fail(std::string("iext lv codec: 应回退 hex: ") +
+                        std::string(bad_hex));
+        }
+        common::json::Value bad_json;
+        if (text::iext_listview_columns_bytes_to_json(bad, bad_json, error)) {
+            return fail(std::string("iext lv codec: bytes→json 应失败: ") +
+                        std::string(bad_hex));
+        }
+    }
+    std::vector<std::uint8_t> trailing = v1;
+    trailing.push_back(0x00);
+    if (text::is_iext_listview_columns(trailing, cols, error)) {
+        return fail("iext lv codec: V1 尾随字节应回退 hex");
+    }
+
+    // ---- JSON→bytes：缺省字段/空标题/未知键/越界/类型错误 ----
+    const auto encode_single = [](const common::json::Value& col,
+                                  std::vector<std::uint8_t>& out,
+                                  std::string& reason) {
+        common::json::Value list = common::json::Value::array();
+        list.push(col);
+        return text::iext_listview_columns_json_to_bytes(list, out, reason);
+    };
+    const auto make_col = [](std::string key, common::json::Value value) {
+        common::json::Value col = common::json::Value::object();
+        col.set("标题", common::json::Value::string("A"));
+        col.set(std::move(key), std::move(value));
+        return col;
+    };
+    {
+        common::json::Value col = common::json::Value::object();
+        col.set("标题", common::json::Value::string("A"));
+        std::vector<std::uint8_t> bytes;
+        if (!encode_single(col, bytes, error) ||
+            bytes != wpp_hex("00FFFFFFFF00000000000000004100")) {
+            return fail("iext lv codec: 缺省字段编码不符: " + error);
+        }
+        if (!text::decode_iext_listview_columns(bytes, cols, error) ||
+            cols.size() != 1 || cols[0].title != "A" ||
+            cols[0].width != 0 || cols[0].align != 0 ||
+            cols[0].image != -1 || cols[0].image_right) {
+            return fail("iext lv codec: 缺省字段解码不符");
+        }
+    }
+    {
+        common::json::Value list = common::json::Value::array();
+        common::json::Value col = common::json::Value::object();
+        col.set("标题", common::json::Value::string(""));
+        col.set("未知字段", common::json::Value::integer(1));
+        list.push(std::move(col));
+        std::vector<std::string> warnings;
+        std::vector<std::uint8_t> bytes;
+        if (!text::iext_listview_columns_json_to_bytes(list, bytes, error,
+                                                       &warnings) ||
+            warnings.size() != 1 ||
+            warnings[0].find("未知字段") == std::string::npos) {
+            return fail("iext lv codec: 空标题/未知字段 warning 不符");
+        }
+        if (!text::decode_iext_listview_columns(bytes, cols, error) ||
+            cols.size() != 1 || !cols[0].title.empty()) {
+            return fail("iext lv codec: 空标题解码不符");
+        }
+    }
+    {
+        // 宽度接受 [-2147483648, 4294967295] 低 32 位。
+        std::vector<std::uint8_t> bytes;
+        if (!encode_single(
+                make_col("宽度", common::json::Value::integer(-2147483648LL)),
+                bytes, error) ||
+            !text::decode_iext_listview_columns(bytes, cols, error) ||
+            cols.size() != 1 || cols[0].width != (-2147483647 - 1)) {
+            return fail("iext lv codec: 宽度 -2147483648 不符");
+        }
+        if (!encode_single(
+                make_col("宽度", common::json::Value::integer(4294967295LL)),
+                bytes, error) ||
+            !text::decode_iext_listview_columns(bytes, cols, error) ||
+            cols.size() != 1 || cols[0].width != -1) {
+            return fail("iext lv codec: 宽度 4294967295 应还原为 -1");
+        }
+        if (encode_single(
+                make_col("宽度", common::json::Value::integer(4294967296LL)),
+                bytes, error) ||
+            encode_single(
+                make_col("宽度", common::json::Value::integer(-2147483649LL)),
+                bytes, error) ||
+            encode_single(make_col("宽度", common::json::Value::string("5")),
+                          bytes, error)) {
+            return fail("iext lv codec: 宽度越界/类型错误应拒绝");
+        }
+    }
+    {
+        std::vector<std::uint8_t> bytes;
+        if (!encode_single(
+                make_col("对齐", common::json::Value::integer(2147483647LL)),
+                bytes, error) ||
+            !encode_single(
+                make_col("图片索引",
+                         common::json::Value::integer(-2147483648LL)),
+                bytes, error)) {
+            return fail("iext lv codec: 对齐/图片索引边界应接受");
+        }
+        if (encode_single(
+                make_col("对齐", common::json::Value::integer(2147483648LL)),
+                bytes, error) ||
+            encode_single(
+                make_col("图片索引",
+                         common::json::Value::integer(2147483648LL)),
+                bytes, error) ||
+            encode_single(
+                make_col("图片索引",
+                         common::json::Value::integer(-2147483649LL)),
+                bytes, error)) {
+            return fail("iext lv codec: 对齐/图片索引越界应拒绝");
+        }
+        if (encode_single(
+                make_col("图片居右", common::json::Value::integer(1)), bytes,
+                error) ||
+            encode_single(
+                make_col("图片居右", common::json::Value::string("true")),
+                bytes, error)) {
+            return fail("iext lv codec: 图片居右非布尔应拒绝");
+        }
+    }
+    {
+        common::json::Value no_title = common::json::Value::object();
+        no_title.set("宽度", common::json::Value::integer(5));
+        common::json::Value bad_title = common::json::Value::object();
+        bad_title.set("标题", common::json::Value::integer(1));
+        common::json::Value nul_title = common::json::Value::object();
+        nul_title.set("标题",
+                      common::json::Value::string(std::string("A\0B", 3)));
+        common::json::Value emoji_title = common::json::Value::object();
+        emoji_title.set("标题",
+                        common::json::Value::string("\xF0\x9F\x98\x80"));
+        std::vector<std::uint8_t> bytes;
+        if (encode_single(no_title, bytes, error) ||
+            encode_single(bad_title, bytes, error) ||
+            encode_single(nul_title, bytes, error) ||
+            encode_single(emoji_title, bytes, error)) {
+            return fail("iext lv codec: 非法标题应拒绝");
+        }
+        common::json::Value non_object_list = common::json::Value::array();
+        non_object_list.push(common::json::Value::integer(1));
+        if (text::iext_listview_columns_json_to_bytes(
+                non_object_list, bytes, error)) {
+            return fail("iext lv codec: 非对象列项应拒绝");
+        }
+        if (text::iext_listview_columns_json_to_bytes(
+                common::json::Value::object(), bytes, error)) {
+            return fail("iext lv codec: 非数组顶层应拒绝");
+        }
+    }
+    return {};
+}
+
+// e2t：假探测源（不依赖 iext.fne/子进程），验证 V1 输出列对象数组、
+// 畸形载荷回退 hex、默认空载荷省略。
+Status test_iext_listview_cols_render() {
+    const std::vector<std::uint8_t> v1 = wpp_hex(kIextLvV1Hex);
+    const std::vector<std::uint8_t> default_block =
+        wpp_hex(kIextLvDefaultBlockHex);
+    struct ColsNames final : text::FormRenderNames {
+        text::ProbeBlock block;
+        text::ProbeBlock defaults;
+        std::string type_name(std::uint32_t) const override {
+            return "超级列表框";
+        }
+        std::string assembly_name(std::uint32_t) const override {
+            return "窗口程序集_窗口1";
+        }
+        std::string property_name(std::uint32_t,
+                                  std::uint32_t index) const override {
+            if (index == 17) return "报表列";
+            return {};
+        }
+        const text::ProbeBlock* probe_block(
+            std::uint32_t,
+            std::span<const std::uint8_t>) const override {
+            return &block;
+        }
+        const text::ProbeBlock* probe_default(
+            std::uint32_t) const override {
+            return &defaults;
+        }
+        bool block_equals_default(
+            std::uint32_t,
+            std::span<const std::uint8_t>) const override {
+            return true;
+        }
+    };
+    const auto render = [&](std::span<const std::uint8_t> payload,
+                            std::span<const std::uint8_t> extension) {
+        ColsNames names;
+        names.block.ok = true;
+        text::ProbeProperty cols;
+        cols.index = 9;  // libmeta 全表 17 - 8
+        cols.ud = 1024;
+        cols.kind = ProbeValueKind::kBytes;
+        cols.bytes.assign(payload.begin(), payload.end());
+        names.block.properties.push_back(cols);
+        names.defaults.ok = true;
+        text::ProbeProperty default_cols;
+        default_cols.index = 9;
+        default_cols.ud = 1024;
+        default_cols.kind = ProbeValueKind::kBytes;
+        names.defaults.properties.push_back(default_cols);
+
+        model::WindowModel window;
+        window.name = "窗口1";
+        window.object_tag = 0x5201000Au;
+        window.asm_tag = 0x1901000Eu;
+        window.self_tag = 0x06010009u;
+        window.self_entry.tag = window.self_tag;
+        window.self_entry.visible = true;
+        window.self_entry.unknown28.assign(28, 0);
+        model::Control control;
+        control.tag = 0x16000001u;
+        control.type_code = 0x00010004u;  // 库序号 1 = iext，类型 index 3
+        control.name = "超级列表框1";
+        control.visible = true;
+        control.unknown28.assign(28, 0);
+        control.extension_raw.assign(extension.begin(), extension.end());
+        window.control_tags.push_back(control.tag);
+        window.controls.push_back(std::move(control));
+        window.record_count = 2;
+        model::WindowSet set;
+        set.windows.push_back(std::move(window));
+        model::ProgramSegment program;
+        model::SupportLib lib;
+        lib.short_name = "iext";
+        program.support_libs.push_back(lib);
+        return text::render_window_form(set.windows[0], set, 0, program,
+                                        names, 0x10000, nullptr, true);
+    };
+    {
+        const common::json::Value form = render(v1, v1);
+        const common::json::Value* children = form.find("子控件");
+        if (children == nullptr || children->items().size() != 1) {
+            return fail("iext lv render: 缺少子控件");
+        }
+        const common::json::Value& control = children->items()[0];
+        if (control.find("扩展数据") != nullptr) {
+            return fail("iext lv render: 可解码时不应输出扩展数据");
+        }
+        const common::json::Value* props = control.find("属性");
+        const common::json::Value* columns =
+            props != nullptr ? props->find("报表列") : nullptr;
+        if (columns == nullptr || !columns->is_array() ||
+            columns->items().size() != 10) {
+            return fail("iext lv render: 报表列应为 10 项数组");
+        }
+        const common::json::Value& first = columns->items()[0];
+        if (first.find("标题") == nullptr || first.find("宽度") == nullptr ||
+            first.find("对齐") == nullptr ||
+            first.find("图片索引") == nullptr ||
+            first.find("图片居右") == nullptr ||
+            first.find("标题")->as_string() != "序号" ||
+            first.find("宽度")->as_int64(0) != 50 ||
+            first.find("对齐")->as_int64(-1) != 0 ||
+            first.find("图片索引")->as_int64(0) != -1 ||
+            first.find("图片居右")->as_bool()) {
+            return fail("iext lv render: 首列字段不符");
+        }
+        const common::json::Value& last = columns->items()[9];
+        if (last.find("标题")->as_string() != "延时等待_代码" ||
+            last.find("宽度")->as_int64(0) != 0) {
+            return fail("iext lv render: 末列字段不符");
+        }
+    }
+    {
+        const std::vector<std::uint8_t> bad =
+            wpp_hex("02FFFFFFFF0000000032000000C5C500");
+        const common::json::Value form = render(bad, bad);
+        const common::json::Value* children = form.find("子控件");
+        const common::json::Value* props =
+            children != nullptr && !children->items().empty()
+                ? children->items()[0].find("属性")
+                : nullptr;
+        const common::json::Value* columns =
+            props != nullptr ? props->find("报表列") : nullptr;
+        if (columns == nullptr || !columns->is_string() ||
+            columns->as_string().rfind("02FF", 0) != 0) {
+            return fail("iext lv render: 畸形载荷应回退 hex");
+        }
+    }
+    {
+        const std::vector<std::uint8_t> empty;
+        const common::json::Value form = render(empty, default_block);
+        const common::json::Value* children = form.find("子控件");
+        if (children == nullptr || children->items().size() != 1) {
+            return fail("iext lv render: 空载荷缺少子控件");
+        }
+        const common::json::Value& control = children->items()[0];
+        const common::json::Value* props = control.find("属性");
+        if (props != nullptr && props->find("报表列") != nullptr) {
+            return fail("iext lv render: 空载荷应省略报表列");
+        }
+        const common::json::Value* marker = control.find("属性默认");
+        if (marker == nullptr || !marker->is_bool() || !marker->as_bool()) {
+            return fail("iext lv render: 全默认块应写 属性默认");
+        }
+        if (control.find("扩展数据") != nullptr) {
+            return fail("iext lv render: 全默认块不应输出扩展数据");
+        }
+    }
+    return {};
+}
+
+// t2e：数组→bytes 走 `__winprop write`（index 9）；真实 347B 块
+// e2t→t2e 逐字节回环；旧 hex 字符串原样写回；非法数组诊断且不写坏块。
+Status test_iext_listview_cols_t2e() {
+    if (!libmeta::locate_library("iext").ok()) return {};
+    const std::vector<std::uint8_t> v1 = wpp_hex(kIextLvV1Hex);
+    const std::vector<std::uint8_t> real_block =
+        wpp_hex(kIextLvRealBlockHex);
+    if (real_block.size() != 347) {
+        return fail("iext lv t2e: 真实块长度应为 347");
+    }
+    common::json::Value v1_json;
+    std::string error;
+    if (!text::iext_listview_columns_bytes_to_json(v1, v1_json, error)) {
+        return fail("iext lv t2e: V1 bytes→json 失败: " + error);
+    }
+    text::FormJsonOptions options;
+    options.support_libs.push_back("krnln");
+    options.support_libs.push_back("iext");
+    const auto build_form = [](common::json::Value properties) {
+        common::json::Value form = common::json::Value::object();
+        form.set("组件类型", common::json::Value::string("窗口"));
+        form.set("名称", common::json::Value::string("窗口1"));
+        common::json::Value control = common::json::Value::object();
+        control.set("组件类型", common::json::Value::string("iext:3"));
+        control.set("名称", common::json::Value::string("超级列表框1"));
+        control.set("属性", std::move(properties));
+        common::json::Value children = common::json::Value::array();
+        children.push(std::move(control));
+        form.set("子控件", std::move(children));
+        return form;
+    };
+    const auto parse = [&](const common::json::Value& form) {
+        return text::parse_form_json(common::json::serialize(form, 4),
+                                     "窗口/窗口1.form.json", options);
+    };
+    // 1) 对象数组 + 标量 → 逐字节重建真实 347B 块。
+    {
+        common::json::Value props = common::json::Value::object();
+        props.set("报表列", v1_json);
+        props.set("类型", common::json::Value::integer(3));
+        props.set("表头可单击", common::json::Value::boolean(false));
+        props.set("整行选择", common::json::Value::boolean(true));
+        props.set("显示表格线", common::json::Value::boolean(true));
+        text::FormJsonResult parsed = parse(build_form(std::move(props)));
+        if (!parsed.diagnostics.empty()) {
+            return fail("iext lv t2e: 数组重建出现诊断: " +
+                        parsed.diagnostics.front().message);
+        }
+        if (parsed.windows.windows.empty() ||
+            parsed.windows.windows[0].controls.empty()) {
+            return fail("iext lv t2e: 数组重建缺少控件");
+        }
+        const std::vector<std::uint8_t> block = combined_extension(
+            parsed.windows.windows[0].controls[0]);
+        if (block != real_block) {
+            return fail("iext lv t2e: 数组重建块与真实 347B 块不一致（实际 " +
+                        std::to_string(block.size()) + "B）");
+        }
+    }
+    // 2) 旧 hex 字符串路径：不校验内容，原样写字节。
+    {
+        const std::vector<std::uint8_t> bad =
+            wpp_hex("02FFFFFFFF0000000032000000C5C500");
+        common::json::Value props = common::json::Value::object();
+        props.set("报表列",
+                  common::json::Value::string(common::format_hex_bytes(
+                      bad, bad.size())));
+        text::FormJsonResult parsed = parse(build_form(std::move(props)));
+        if (!parsed.diagnostics.empty()) {
+            return fail("iext lv t2e: hex 路径出现诊断: " +
+                        parsed.diagnostics.front().message);
+        }
+        const std::vector<std::uint8_t> block = combined_extension(
+            parsed.windows.windows[0].controls[0]);
+        if (block.size() != 140 || egrid_u32(block, 112) != bad.size() ||
+            !std::equal(bad.begin(), bad.end(), block.begin() + 116)) {
+            return fail("iext lv t2e: 旧 hex 路径未原样写回");
+        }
+    }
+    // 3) 非法数组：诊断并忽略，结果等同没有该属性。
+    {
+        common::json::Value bad_col = common::json::Value::object();
+        bad_col.set("标题", common::json::Value::integer(1));
+        common::json::Value bad_list = common::json::Value::array();
+        bad_list.push(std::move(bad_col));
+        common::json::Value props = common::json::Value::object();
+        props.set("报表列", std::move(bad_list));
+        props.set("类型", common::json::Value::integer(3));
+        text::FormJsonResult bad = parse(build_form(std::move(props)));
+        if (!has_diagnostic(bad, "报表列")) {
+            return fail("iext lv t2e: 非法数组未产生诊断");
+        }
+        common::json::Value base_props = common::json::Value::object();
+        base_props.set("类型", common::json::Value::integer(3));
+        text::FormJsonResult base = parse(build_form(std::move(base_props)));
+        if (!base.diagnostics.empty()) {
+            return fail("iext lv t2e: 基准表单出现诊断");
+        }
+        if (combined_extension(bad.windows.windows[0].controls[0]) !=
+            combined_extension(base.windows.windows[0].controls[0])) {
+            return fail("iext lv t2e: 非法数组写坏了属性块");
+        }
+    }
+    // 4) e2t（真实探测）→ t2e → e2t 字节/JSON 回环。
+    {
+        struct IextRenderNames final : text::FormRenderNames {
+            libmeta::LibMetadataSet libs;
+            const WindowPropertyProbe* probe = nullptr;
+            IextRenderNames() { (void)libs.load("iext"); }
+            std::string type_name(std::uint32_t code) const override {
+                const libmeta::LibMetadata* metadata =
+                    libs.find("iext");
+                const std::uint32_t type =
+                    (code & ~0x20000000u) & 0xFFFFu;
+                if (metadata != nullptr && type > 0) {
+                    if (const std::string* name =
+                            metadata->type_name(type - 1)) {
+                        return *name;
+                    }
+                }
+                return "<TAG>";
+            }
+            std::string property_name(std::uint32_t code,
+                                      std::uint32_t index) const override {
+                const libmeta::LibMetadata* metadata =
+                    libs.find("iext");
+                const std::uint32_t type =
+                    (code & ~0x20000000u) & 0xFFFFu;
+                if (metadata != nullptr && type > 0) {
+                    if (const std::string* name =
+                            metadata->type_property_name(type - 1, index)) {
+                        return *name;
+                    }
+                }
+                return {};
+            }
+            std::string assembly_name(std::uint32_t) const override {
+                return "窗口程序集_窗口1";
+            }
+            const text::ProbeBlock* probe_block(
+                std::uint32_t code,
+                std::span<const std::uint8_t> block) const override {
+                return probe == nullptr
+                           ? nullptr
+                           : probe->find(code & ~0x20000000u, block);
+            }
+            const text::ProbeBlock* probe_default(
+                std::uint32_t code) const override {
+                return probe == nullptr
+                           ? nullptr
+                           : probe->find_default(code & ~0x20000000u);
+            }
+            bool block_equals_default(
+                std::uint32_t code,
+                std::span<const std::uint8_t> block) const override {
+                if (probe == nullptr) return false;
+                const std::vector<std::uint8_t>* defaults =
+                    probe->default_block(code & ~0x20000000u);
+                return defaults != nullptr &&
+                       defaults->size() == block.size() &&
+                       std::equal(defaults->begin(), defaults->end(),
+                                  block.begin());
+            }
+        };
+        constexpr std::uint32_t kListViewCode = 0x00020004u;
+        WindowPropertyProbe probe;
+        std::string warning;
+        ProbeItem item;
+        item.lib = "iext";
+        item.type_code = kListViewCode;
+        item.block = real_block;
+        if (!probe.probe({item}, warning)) {
+            return fail("iext lv t2e: 真实探测失败: " + warning);
+        }
+        model::WindowModel window;
+        window.name = "窗口1";
+        window.object_tag = 0x5201000Au;
+        window.asm_tag = 0x1901000Eu;
+        window.self_tag = 0x06010009u;
+        window.self_entry.tag = window.self_tag;
+        window.self_entry.visible = true;
+        window.self_entry.unknown28.assign(28, 0);
+        model::Control control;
+        control.tag = 0x16000001u;
+        control.type_code = kListViewCode;
+        control.name = "超级列表框_码头电子放行账号";
+        control.visible = true;
+        control.unknown28.assign(28, 0);
+        control.extension_raw = real_block;
+        window.control_tags.push_back(control.tag);
+        window.controls.push_back(std::move(control));
+        window.record_count = 2;
+        model::ProgramSegment program;
+        model::SupportLib krnln_lib;
+        krnln_lib.short_name = "krnln";
+        program.support_libs.push_back(krnln_lib);
+        model::SupportLib iext_lib;
+        iext_lib.short_name = "iext";
+        program.support_libs.push_back(iext_lib);
+        IextRenderNames names;
+        names.probe = &probe;
+        if (names.libs.find("iext") == nullptr) {
+            return {};
+        }
+        model::WindowSet set;
+        set.windows.push_back(window);
+        const common::json::Value form1 = text::render_window_form(
+            set.windows[0], set, 0, program, names, 0x10000, nullptr, true);
+        const common::json::Value* children = form1.find("子控件");
+        if (children == nullptr || children->items().size() != 1) {
+            return fail("iext lv e2t: 缺少子控件");
+        }
+        const common::json::Value& c1 = children->items()[0];
+        if (c1.find("扩展数据") != nullptr) {
+            return fail("iext lv e2t: 真实块不应回退扩展数据");
+        }
+        const common::json::Value* props1 = c1.find("属性");
+        const common::json::Value* cols1 =
+            props1 != nullptr ? props1->find("报表列") : nullptr;
+        if (cols1 == nullptr || !cols1->is_array() ||
+            cols1->items().size() != 10 ||
+            props1->find("类型") == nullptr ||
+            props1->find("类型")->as_int64(0) != 3 ||
+            props1->find("表头可单击") == nullptr ||
+            props1->find("表头可单击")->as_bool()) {
+            return fail("iext lv e2t: 真实块属性输出不符");
+        }
+        text::FormJsonResult parsed =
+            parse(form1);
+        if (!parsed.diagnostics.empty()) {
+            return fail("iext lv e2t→t2e: 诊断: " +
+                        parsed.diagnostics.front().message);
+        }
+        if (parsed.windows.windows.empty() ||
+            parsed.windows.windows[0].controls.empty() ||
+            combined_extension(parsed.windows.windows[0].controls[0]) !=
+                real_block) {
+            return fail("iext lv e2t→t2e: 未逐字节还原真实 347B 块");
+        }
+        model::WindowSet set2 = parsed.windows;
+        const common::json::Value form2 = text::render_window_form(
+            set2.windows[0], set2, 0, program, names, 0x10000, nullptr, true);
+        if (common::json::serialize(form2, 4) !=
+            common::json::serialize(form1, 4)) {
+            return fail("iext lv e2t→t2e→e2t: form.json 不一致");
+        }
     }
     return {};
 }

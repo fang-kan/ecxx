@@ -401,6 +401,7 @@ Status test_r13_class_member_loop();
 Status test_w20c2_self_ref_array();
 Status test_w20c2_global_exit_dtor();
 Status test_w20c2_dynamic_array_owner();
+Status test_w20c2_dynamic_array_return_value();
 Status test_w20c2b_override();
 Status test_w20c2b_virtual_dispatch();
 Status test_w20c2b_ctor_dtor();
@@ -3576,6 +3577,84 @@ Status test_w20c2_dynamic_array_owner() {
     return {};
 }
 
+// W20c2 返回值回归：动态库命令同时有返回值（EAX）与 AS_RECEIVE_VAR_ARRAY
+// 出参（旧数组块压栈）时，调用后必须先恢复返回值再丢弃旧块指针。
+// 复现用户样本：`count ＝ json.取所有属性名 (, names)` 的 count 必须是
+// 属性个数（22），而非 names 旧块指针；同时 names 长度正确。
+Status test_w20c2_dynamic_array_return_value() {
+    if (!common::path_exists("D:\\e\\lib\\rocket_support.fne")) return {};
+    const std::string directory = unique_w16a_directory();
+    if (directory.empty()) {
+        return fail("w20c2_dynamic_array_return_value: cannot create temp directory");
+    }
+    const std::string project =
+        common::path_join(directory, "dynret");
+    const std::string config =
+        "{\n"
+        "    \"程序类型\": 1,\n"
+        "    \"名称\": \"dynret\",\n"
+        "    \"作者\": \"\",\n"
+        "    \"描述\": \"dynamic array return value\",\n"
+        "    \"版本\": {\"主版本\": 0, \"次版本\": 1},\n"
+        "    \"支持库\": [\"krnln\", \"rocket_support\"],\n"
+        "    \"模块\": []\n"
+        "}";
+    Status status = w19_write_file(
+        common::path_join(project, "配置.config.json"), config);
+    if (status.ok()) {
+        status = w19_write_file(
+            common::path_join(project,
+                              common::path_join("代码",
+                                                "main.static.e.txt")),
+            ".版本 2\n"
+            ".支持库 krnln\n"
+            ".支持库 rocket_support\n"
+            "\n"
+            ".程序集 main, , W20c2 动态数组返回值\n"
+            "\n"
+            ".子程序 _启动子程序, 整数型, , 本程序在启动后最先执行\n"
+            "    .局部变量 json, 火箭_JSON_对象\n"
+            "    .局部变量 names, 文本型, , “0”\n"
+            "    .局部变量 count, 整数型\n"
+            "    .局部变量 i, 整数型\n"
+            "    json.创建 ()\n"
+            "    .计次循环首 (22, i)\n"
+            "        json.置整数 (“k” ＋ 到文本 (i), i)\n"
+            "    .计次循环尾 ()\n"
+            "    count ＝ json.取所有属性名 (, names)\n"
+            "    标准输出 (, 到文本 (count) ＋ 字符 (10))\n"
+            "    标准输出 (, 到文本 (取数组成员数 (names)) ＋ 字符 (10))\n"
+            "    返回 (0)\n");
+    }
+    if (!status.ok()) {
+        remove_directory_tree(directory);
+        return status;
+    }
+    const std::string exe_path = common::path_join(directory, "dynret.exe");
+    const CliResult build = run_cli({"exe", project, exe_path});
+    if (build.code != 0 || !exe_build_ok(build.out)) {
+        remove_directory_tree(directory);
+        return fail("w20c2_dynamic_array_return_value: exe code=" +
+                    std::to_string(build.code) + " out=" + build.out +
+                    " err=" + build.err);
+    }
+    int exit_code = -1;
+    std::string stdout_text;
+    const Status run_status =
+        run_executable_capture(exe_path, exit_code, stdout_text);
+    remove_directory_tree(directory);
+    if (!run_status.ok()) return run_status;
+    if (exit_code != 0) {
+        return fail("w20c2_dynamic_array_return_value: exit=" +
+                    std::to_string(exit_code));
+    }
+    if (stdout_text != "22\r\n22\r\n") {
+        return fail("w20c2_dynamic_array_return_value: stdout=" +
+                    w18_escape(stdout_text) + " != 22\\r\\n22\\r\\n");
+    }
+    return {};
+}
+
 // W20d+SubPtr：`.e` 段 5 `1E <方法TAG>` / 文本 `&方法`
 //   - 运行期值必须是可调用的方法代码地址（ECL 实测：CreateThread 的
 //     lpStartAddress 直接收到方法地址，线程体按声明参数执行）；
@@ -4021,6 +4100,8 @@ constexpr TestCase kW20C2ATests[] = {
      &test_w20c2_global_exit_dtor, true},
     {"w20c2_dynamic_array_owner", TestGroup::kCodegen,
      &test_w20c2_dynamic_array_owner, true},
+    {"w20c2_dynamic_array_return_value", TestGroup::kCodegen,
+     &test_w20c2_dynamic_array_return_value, true},
 };
 
 constexpr TestCase kW20C2BTests[] = {

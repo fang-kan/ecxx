@@ -10,7 +10,7 @@
   `默认Link.ini` 一致）。
 - 内部字符串统一 UTF-8，只在读写易语言数据的边界转换 GBK。
 
-当前版本见 `ecxx --version`（0.1.16）。
+当前版本见 `ecxx --version`（0.1.17）。
 
 ## 快速开始
 
@@ -248,7 +248,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1
 
 - 仓库：https://github.com/fang-kan/ecxx （Public，MIT）
 - Release：https://github.com/fang-kan/ecxx/releases （`ecxx.exe`、
-  `ecxx-slim.exe`、`ecxx-gui.exe`、`run-exe-timeout.ps1`）
+  `ecxx-slim.exe`、`ecxx-gui.exe`、`epad.exe` 简易 IDE、`run-exe-timeout.ps1`）
 - 发布目录：`C:\Users\fang\Desktop\code\ecxx-github`（独立 git 仓库，
   `bin/` 放构建产物）
 - 更新流程见 `docs/delivery.md` §11。

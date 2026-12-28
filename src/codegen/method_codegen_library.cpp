@@ -3950,9 +3950,11 @@ common::Status emit_library_call(Context& ctx, const ast::Ref& ref, const ast::R
             if (!array.is_member) emit_array_owned_set(ctx, array, 1);
             ctx.emitter.bind_label(done);
         }
+        // 栈布局：[esp]=保存的返回值（若 save_eax），其后依次为旧块指针。
+        // 必须先弹出返回值，再丢弃旧块指针，否则 EAX 会拿到第一个旧块指针。
+        if (save_eax) ctx.emitter.pop_r32(Reg::eax);
         ctx.emitter.add_r32_imm32(
             Reg::esp, static_cast<std::uint32_t>(4 * saved_count));
-        if (save_eax) ctx.emitter.pop_r32(Reg::eax);
     }
     // 动态库文本返回也按 Owned：运行期桩固定把它复制到 krnl_MMalloc 块，
     // 与静态库返回使用同一释放路径（_krnl_MFree）。

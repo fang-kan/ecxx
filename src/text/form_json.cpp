@@ -9,6 +9,7 @@
 #include "text/form_font.h"
 #include "text/form_list_values.h"
 #include "text/iext3_pages.h"
+#include "text/iext_listview_cols.h"
 #include "text/window_property_probe_client.h"
 
 #include <algorithm>
@@ -1482,6 +1483,30 @@ private:
                         diagnostics_.add_nonfatal(
                             child_path(props_path, key),
                             "属性 “" + key + "” " + pages_error + "，已忽略");
+                        continue;
+                    }
+                    for (const std::string& note : warnings) {
+                        diagnostics_.add_nonfatal(
+                            child_path(props_path, key), note);
+                    }
+                    update.kind = ProbeValueKind::kBytes;
+                    update.index = full_index - 8;
+                    item.updates.push_back(std::move(update));
+                    continue;
+                }
+                // iext 超级列表框 `报表列`（UD1024）：JSON 列对象数组编码为
+                // bytes 后交给 `__winprop write`（Notify 可写回 UD1024）。
+                // 旧 hex 字符串保持原路径，不校验内容、原样写字节。
+                if (is_iext_lib_name(lib) && key == "报表列" &&
+                    info->ud_type == kUdCustomize && value.is_array()) {
+                    ProbeUpdate update;
+                    std::string error;
+                    std::vector<std::string> warnings;
+                    if (!iext_listview_columns_json_to_bytes(
+                            value, update.bytes, error, &warnings)) {
+                        diagnostics_.add_nonfatal(
+                            child_path(props_path, key),
+                            "属性 “" + key + "” " + error + "，已忽略");
                         continue;
                     }
                     for (const std::string& note : warnings) {

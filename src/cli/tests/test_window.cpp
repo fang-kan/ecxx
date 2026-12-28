@@ -42,6 +42,10 @@ Status test_egrid_gridhead_t2e();
 // iext3 高级选择夹 `子夹管理` UD1024 codec/e2t（test_window_property.cpp）。
 Status test_iext3_pages_codec();
 Status test_iext3_pages_render();
+// iext 超级列表框 `报表列` UD1024 codec/e2t/t2e（test_window_property.cpp）。
+Status test_iext_listview_cols_codec();
+Status test_iext_listview_cols_render();
+Status test_iext_listview_cols_t2e();
 
 W5bStats g_w5b_stats;
 double g_w5b_client_ms = 0.0;
@@ -3264,6 +3268,13 @@ constexpr TestCase kW5bTests[] = {
     // iext3 高级选择夹 `子夹管理`（UD1024）页标题/图标结构化。
     {"iext3_pages_codec", TestGroup::kEmit, &test_iext3_pages_codec},
     {"iext3_pages_render", TestGroup::kEmit, &test_iext3_pages_render},
+    // iext 超级列表框 `报表列`（UD1024）列对象数组 codec/e2t/t2e。
+    {"iext_listview_cols_codec", TestGroup::kEmit,
+     &test_iext_listview_cols_codec},
+    {"iext_listview_cols_render", TestGroup::kEmit,
+     &test_iext_listview_cols_render},
+    {"iext_listview_cols_t2e", TestGroup::kEmit,
+     &test_iext_listview_cols_t2e},
 };
 
 constexpr TestCase kW5cTests[] = {

@@ -9,6 +9,7 @@
 #include "text/egrid_gridhead.h"
 #include "text/form_font.h"
 #include "text/iext3_pages.h"
+#include "text/iext_listview_cols.h"
 #include "text/form_list_values.h"
 #include "text/resource_manifest.h"
 
@@ -445,6 +446,16 @@ private:
                     structured = iext3_pages_bytes_to_json(
                         property.bytes, json_value, pages_error);
                 }
+            }
+            // iext 超级列表框 `报表列`（UD1024）：列对象数组。只有库短名
+            // iext、属性名 报表列、UD1024 且 decode→encode 逐字节无损时
+            // 才展开；flag 非 0/1/非法 GBK/尾随字节等任何失败回退 hex。
+            if (!structured && property.kind == ProbeValueKind::kBytes &&
+                property.ud == kUdCustomize &&
+                is_iext_lib_name(lib_name) && name == "报表列") {
+                std::string cols_error;
+                structured = iext_listview_columns_bytes_to_json(
+                    property.bytes, json_value, cols_error);
             }
             if (!structured && list_property == FormListProperty::kListItems) {
                 std::string error;
