@@ -1252,6 +1252,468 @@ Status test_w50k_symbol_module_stale_class_rebind() {
     return {};
 }
 
+// 0x500 符号名 DLL 回绑：DLL 声明表里只有现行 TAG，旧引用 TAG 靠 0x500
+// 名字唯一命中现行声明（同名多候选保持歧义，不猜）。
+Status test_w50k_symbol_dll_rebind() {
+    ast::Program program;
+    ast::AstBuilder builder(program.arena);
+    ast::DllDecl dll;
+    dll.tag = 0x0A8DD960u;
+    dll.name = builder.intern("API_Foo");
+    dll.dll_name = builder.intern("Kernel32.dll");
+    dll.func_name = builder.intern("Foo");
+    dll.ret_type = 0x80000301u;
+    program.dlls.push_back(dll);
+
+    ast::Ref ref;
+    ref.kind = ast::RefKind::Dll;
+    ref.lib = 0xFFFDu;
+    ref.tag = 0x0AA2FAFAu;
+    ref.name = builder.intern("API_Foo");
+    ref.bound = 1;
+    ref.symbol_named = 1;
+    const ast::RefId ref_id = builder.add_ref(ref);
+
+    const bind::SymbolNameRebindStats stats =
+        bind::resolve_symbol_name_refs(program);
+    const ast::Ref* rebound = ast::ref_at(program, ref_id);
+    if (rebound == nullptr || rebound->tag != 0x0A8DD960u ||
+        rebound->symbol_named != 0 || stats.dll_refs != 1 ||
+        stats.ambiguous_dll_refs != 0 || stats.unresolved_dll_refs != 0 ||
+        !stats.warnings.empty()) {
+        return fail("w50k dll rebind: 旧 DLL TAG 未按名回绑到声明");
+    }
+    return {};
+}
+
+Status test_w50k_symbol_dll_rebind_ambiguous() {
+    ast::Program program;
+    ast::AstBuilder builder(program.arena);
+    for (std::uint32_t i = 0; i < 2; ++i) {
+        ast::DllDecl dll;
+        dll.tag = 0x0A8DD960u + i;
+        dll.name = builder.intern("API_Dup");
+        dll.dll_name = builder.intern("Kernel32.dll");
+        dll.func_name = builder.intern("Dup");
+        dll.ret_type = 0x80000301u;
+        program.dlls.push_back(dll);
+    }
+    ast::Ref ref;
+    ref.kind = ast::RefKind::Dll;
+    ref.lib = 0xFFFDu;
+    ref.tag = 0x0AA2FAFAu;
+    ref.name = builder.intern("API_Dup");
+    ref.bound = 1;
+    ref.symbol_named = 1;
+    const ast::RefId ref_id = builder.add_ref(ref);
+
+    const bind::SymbolNameRebindStats stats =
+        bind::resolve_symbol_name_refs(program);
+    const ast::Ref* rebound = ast::ref_at(program, ref_id);
+    if (rebound == nullptr || rebound->tag != 0x0AA2FAFAu ||
+        rebound->symbol_named != 1 || stats.dll_refs != 0 ||
+        stats.ambiguous_dll_refs != 1 ||
+        stats.warnings.size() != 1 ||
+        stats.warnings.front().find("DLL 命令回绑歧义") ==
+            std::string::npos) {
+        return fail("w50k dll rebind ambiguous: 多候选未保持歧义");
+    }
+    return {};
+}
+
+// 符号名平坦方法回绑（最终一致）：无关 0x49 类方法不参与候选，且本地
+// 方法优先于模块导入方法。调用者放在第三个程序集，避免“同类优先”代劳。
+Status test_w50k_symbol_module_flat_local_first() {
+    ast::Program program;
+    ast::AstBuilder builder(program.arena);
+
+    const auto add_impl = [&](std::string_view name, std::uint32_t tag,
+                              std::uint32_t owner) {
+        ast::Stmt target_body;
+        target_body.kind = ast::StmtKind::Block;
+        ast::Method method;
+        method.name = builder.intern(name);
+        method.tag = tag;
+        method.owner = owner;
+        method.body = builder.add_stmt(target_body);
+        method.ret_type = 0x80000301u;
+        program.methods.push_back(method);
+    };
+    add_impl("keySeting_getValue", 0x0413F8BAu, 0x0913179Du);  // 本地实现
+    add_impl("keySeting_getValue", 0x04C60002u, 0x09A2D185u);  // 模块导入
+    add_impl("keySeting_getValue", 0x04A28AB6u, 0x49A28D05u);  // 无关类
+
+    ast::Assembly local;
+    local.tag = 0x0913179Du;
+    local.name = builder.intern("程序集_小程序_辅助");
+    local.methods = {0, 1};
+    program.assemblies.push_back(local);
+    ast::Assembly imported;
+    imported.tag = 0x09A2D185u;
+    imported.name = builder.intern("__ecmod1_m_1");
+    imported.methods = {1, 1};
+    program.assemblies.push_back(imported);
+    ast::Assembly foreign;
+    foreign.tag = 0x49A28D05u;
+    foreign.name = builder.intern("数据库读写类");
+    foreign.base = 0xFFFFFFFFu;
+    foreign.methods = {2, 1};
+    program.assemblies.push_back(foreign);
+
+    ast::Ref call_ref;
+    call_ref.kind = ast::RefKind::Module;
+    call_ref.tag = 0x04A2F982u;
+    call_ref.lib = 0xFFFEu;
+    call_ref.name = builder.intern("keySeting_getValue");
+    call_ref.bound = 1;
+    call_ref.symbol_named = 1;
+    ast::Stmt call;
+    call.kind = ast::StmtKind::CallStmt;
+    call.ref = builder.add_ref(call_ref);
+    const ast::StmtId call_id = builder.add_stmt(call);
+    ast::Stmt block;
+    block.kind = ast::StmtKind::Block;
+    block.kids = builder.add_stmt_children(
+        std::span<const ast::StmtId>(&call_id, 1));
+    const ast::StmtId block_id = builder.add_stmt(block);
+    ast::Method caller;
+    caller.name = builder.intern("caller");
+    caller.tag = 0x04010001u;
+    caller.owner = 0x09000003u;
+    caller.body = block_id;
+    program.methods.push_back(caller);
+
+    const std::unordered_set<std::uint32_t> imported_tags{0x04C60002u};
+    const bind::SymbolNameRebindStats stats = bind::resolve_symbol_name_refs(
+        program, nullptr, false, &imported_tags);
+    if (stats.module_method_refs != 1 ||
+        stats.ambiguous_module_refs != 0 ||
+        stats.unresolved_module_refs != 0 || !stats.warnings.empty()) {
+        return fail("w50k flat local first: 统计不符 refs=" +
+                    std::to_string(stats.module_method_refs) + " ambiguous=" +
+                    std::to_string(stats.ambiguous_module_refs));
+    }
+    const ast::Stmt* rebound_call = ast::stmt_at(program, call_id);
+    const ast::Ref* rebound =
+        rebound_call != nullptr ? ast::ref_at(program, rebound_call->ref)
+                                : nullptr;
+    if (rebound == nullptr || rebound->kind != ast::RefKind::Method ||
+        rebound->tag != 0x0413F8BAu) {
+        return fail("w50k flat local first: 未回绑到本地方法");
+    }
+    return {};
+}
+
+// 两个本地非类实现同名（无无关类/模块导入可过滤）：仍须报歧义，不猜。
+Status test_w50k_symbol_module_flat_ambiguous_kept() {
+    ast::Program program;
+    ast::AstBuilder builder(program.arena);
+    const auto add_impl = [&](std::uint32_t tag, std::uint32_t owner) {
+        ast::Stmt body;
+        body.kind = ast::StmtKind::Block;
+        ast::Method method;
+        method.name = builder.intern("同名");
+        method.tag = tag;
+        method.owner = owner;
+        method.body = builder.add_stmt(body);
+        program.methods.push_back(method);
+    };
+    add_impl(0x04010010u, 0x09010010u);
+    add_impl(0x04010011u, 0x09010011u);
+
+    ast::Ref call_ref;
+    call_ref.kind = ast::RefKind::Module;
+    call_ref.tag = 0x04A2F982u;
+    call_ref.lib = 0xFFFEu;
+    call_ref.name = builder.intern("同名");
+    call_ref.bound = 1;
+    call_ref.symbol_named = 1;
+    ast::Stmt call;
+    call.kind = ast::StmtKind::CallStmt;
+    call.ref = builder.add_ref(call_ref);
+    const ast::StmtId call_id = builder.add_stmt(call);
+    ast::Stmt block;
+    block.kind = ast::StmtKind::Block;
+    block.kids = builder.add_stmt_children(
+        std::span<const ast::StmtId>(&call_id, 1));
+    ast::Method caller;
+    caller.name = builder.intern("caller");
+    caller.tag = 0x04010001u;
+    caller.owner = 0x09010000u;
+    caller.body = builder.add_stmt(block);
+    program.methods.push_back(caller);
+
+    const bind::SymbolNameRebindStats stats =
+        bind::resolve_symbol_name_refs(program);
+    const ast::Stmt* rebound_call = ast::stmt_at(program, call_id);
+    const ast::Ref* rebound =
+        rebound_call != nullptr ? ast::ref_at(program, rebound_call->ref)
+                                : nullptr;
+    if (rebound == nullptr || rebound->kind != ast::RefKind::Module ||
+        rebound->tag != 0x04A2F982u || stats.module_method_refs != 0 ||
+        stats.ambiguous_module_refs != 1 || stats.warnings.empty()) {
+        return fail("w50k flat ambiguous: 同名多实现被误绑/未报歧义");
+    }
+    return {};
+}
+
+// 合成 0x500 符号名段（单条 TAG→名字，格式同 container_writer
+// build_txt_symbols）：用于端到端 check 验证 0x500 旧 TAG 回绑。
+std::vector<std::uint8_t> w50k_single_symbol_segment(
+    std::uint32_t tag, std::string_view gbk_name) {
+    std::vector<std::uint8_t> out;
+    const auto put_u32 = [&out](std::uint32_t value) {
+        for (int i = 0; i < 4; ++i) {
+            out.push_back(static_cast<std::uint8_t>((value >> (8 * i)) & 0xFFu));
+        }
+    };
+    std::uint32_t sum = 0;
+    for (const char raw : gbk_name) {
+        const std::uint8_t byte = static_cast<std::uint8_t>(raw);
+        sum += (byte >= 'a' && byte <= 'z')
+                   ? static_cast<std::uint32_t>(byte - 32)
+                   : static_cast<std::uint32_t>(byte);
+    }
+    const std::uint32_t hash =
+        static_cast<std::uint32_t>(
+            static_cast<std::uint8_t>(gbk_name.front())) |
+        ((sum & 0xFFFFu) << 8) |
+        (static_cast<std::uint32_t>((gbk_name.size() + 1) & 0xFFu) << 24);
+    const std::uint32_t block_length =
+        static_cast<std::uint32_t>(12 + gbk_name.size() + 1);
+    put_u32(0);  // 路径长
+    put_u32(1);  // 条目数
+    put_u32(block_length);
+    put_u32(tag);
+    put_u32(hash);
+    put_u32(0);  // 名字偏移
+    out.insert(out.end(), gbk_name.begin(), gbk_name.end());
+    out.push_back(0);
+    for (int i = 0; i < 16; ++i) out.push_back(0);
+    put_u32(0xFFFFFFFFu);
+    return out;
+}
+
+// 端到端 check：`.e` 方法体引用旧 DLL TAG，0x500 符号段给出同名；
+// 必须按名绑定到现行 DLL 声明（errors=0，不再 BIND_NOT_FOUND）。
+Status test_w50k_symbol_dll_check_rebinds() {
+    const std::string directory = unique_w16a_directory();
+    if (directory.empty()) return fail("w50k dll check: 临时目录失败");
+    const std::string path = common::path_join(directory, "old_dll.e");
+
+    ast::Program program;
+    ast::AstBuilder builder(program.arena);
+    ast::DllDecl dll;
+    dll.tag = 0x0A8DD960u;
+    dll.name = builder.intern("API_Foo");
+    dll.dll_name = builder.intern("Kernel32.dll");
+    dll.func_name = builder.intern("Foo");
+    dll.ret_type = 0x80000301u;
+    program.dlls.push_back(dll);
+
+    ast::Ref callee;
+    callee.kind = ast::RefKind::Dll;
+    callee.lib = 0xFFFDu;
+    callee.tag = 0x0AA2FAFAu;  // 旧 TAG，不在声明表
+    callee.bound = 1;
+    const ast::RefId callee_id = builder.add_ref(callee);
+    ast::Stmt call;
+    call.kind = ast::StmtKind::CallStmt;
+    call.offset = 0;
+    call.ref = callee_id;
+    const ast::StmtId call_id = builder.add_stmt(call);
+    ast::Expr zero;
+    zero.kind = ast::ExprKind::Literal;
+    zero.lit_kind = static_cast<std::uint8_t>(ast::LitKind::Int);
+    zero.value = 0;
+    const ast::ExprId zero_id = builder.add_expr(zero);
+    ast::Stmt ret;
+    ret.kind = ast::StmtKind::Return;
+    ret.offset = 0;
+    ret.expr_a = zero_id;
+    const ast::StmtId ret_id = builder.add_stmt(ret);
+    const ast::StmtId statements[] = {call_id, ret_id};
+    ast::Stmt root;
+    root.kind = ast::StmtKind::Block;
+    root.offset = 0;
+    root.kids = builder.add_stmt_children(statements);
+    const ast::StmtId body_id = builder.add_stmt(root);
+
+    ast::Method method;
+    method.name = builder.intern("_启动子程序");
+    method.tag = 0x04010001u;
+    method.owner = 0x09010000u;
+    method.attr = 0;
+    method.ret_type = 0x80000301u;
+    method.body = body_id;
+    method.extra.origin = static_cast<std::uint8_t>(ast::Origin::FromTxt);
+    program.methods.push_back(method);
+
+    ast::Assembly assembly;
+    assembly.name = builder.intern("main");
+    assembly.tag = 0x09010000u;
+    assembly.methods = ast::Range{0, 1};
+    program.assemblies.push_back(assembly);
+
+    writer::FromTxtMeta meta;
+    meta.program_type = 1;
+    meta.name = "old_dll";
+    meta.faithful.symbol_names =
+        w50k_single_symbol_segment(0x0AA2FAFAu, "API_Foo");
+    writer::ContainerWriteRequest request;
+    request.program = &program;
+    request.from_txt = &meta;
+    auto written = writer::write_container(request);
+    if (!written.ok()) {
+        remove_directory_tree(directory);
+        return fail("w50k dll check: 写 .e: " +
+                    written.status().to_string());
+    }
+    if (auto status = common::write_all(path, written.value());
+        !status.ok()) {
+        remove_directory_tree(directory);
+        return status;
+    }
+    const CliResult checked = run_cli({"check", path});
+    remove_directory_tree(directory);
+    if (checked.code != 0 ||
+        checked.out.find("errors=0") == std::string::npos ||
+        checked.err.find("BIND_NOT_FOUND") != std::string::npos ||
+        checked.err.find("BIND_MODULE_SYMBOL") != std::string::npos ||
+        checked.out.find("BIND_NOT_FOUND") != std::string::npos) {
+        return fail("w50k dll check: 仍旧 TAG 未回绑 code=" +
+                    std::to_string(checked.code) + " out=" + checked.out +
+                    " err=" + checked.err);
+    }
+    return {};
+}
+
+// 端到端 check：`.e` 平坦调用旧方法 TAG（0x500 给出名字），同名候选含
+// 本地方法/无关 0x49 类方法；必须过滤无关类并本地唯一命中，不产生
+// 0x500 回绑歧义/BIND_MODULE_SYMBOL 警告。
+Status test_w50k_symbol_flat_check_rebinds() {
+    const std::string directory = unique_w16a_directory();
+    if (directory.empty()) return fail("w50k flat check: 临时目录失败");
+    const std::string path = common::path_join(directory, "old_flat.e");
+
+    ast::Program program;
+    ast::AstBuilder builder(program.arena);
+    const auto make_return_method = [&](std::string_view name,
+                                        std::uint32_t tag, std::uint32_t owner,
+                                        int value) -> ast::Method {
+        ast::Expr lit;
+        lit.kind = ast::ExprKind::Literal;
+        lit.lit_kind = static_cast<std::uint8_t>(ast::LitKind::Int);
+        lit.value = value;
+        const ast::ExprId lit_id = builder.add_expr(lit);
+        ast::Stmt ret;
+        ret.kind = ast::StmtKind::Return;
+        ret.offset = 0;
+        ret.expr_a = lit_id;
+        const ast::StmtId ret_id = builder.add_stmt(ret);
+        ast::Stmt root;
+        root.kind = ast::StmtKind::Block;
+        root.offset = 0;
+        root.kids = builder.add_stmt_children(
+            std::span<const ast::StmtId>(&ret_id, 1));
+        ast::Method method;
+        method.name = builder.intern(name);
+        method.tag = tag;
+        method.owner = owner;
+        method.attr = 0;
+        method.ret_type = 0x80000301u;
+        method.body = builder.add_stmt(root);
+        method.extra.origin =
+            static_cast<std::uint8_t>(ast::Origin::FromTxt);
+        return method;
+    };
+    program.methods.push_back(
+        make_return_method("Foo", 0x0413F8BAu, 0x09010000u, 1));
+    program.methods.push_back(
+        make_return_method("Foo", 0x04A28AB6u, 0x49A28D05u, 2));
+
+    // 调用者：平坦调用旧方法 TAG 0x04A2F982（0x500 名字 Foo）。
+    ast::Ref callee;
+    callee.kind = ast::RefKind::Method;
+    callee.lib = 0xFFFEu;
+    callee.tag = 0x04A2F982u;
+    callee.bound = 1;
+    const ast::RefId callee_id = builder.add_ref(callee);
+    ast::Stmt call;
+    call.kind = ast::StmtKind::CallStmt;
+    call.offset = 0;
+    call.ref = callee_id;
+    const ast::StmtId call_id = builder.add_stmt(call);
+    ast::Expr zero;
+    zero.kind = ast::ExprKind::Literal;
+    zero.lit_kind = static_cast<std::uint8_t>(ast::LitKind::Int);
+    zero.value = 0;
+    const ast::ExprId zero_id = builder.add_expr(zero);
+    ast::Stmt ret;
+    ret.kind = ast::StmtKind::Return;
+    ret.offset = 0;
+    ret.expr_a = zero_id;
+    const ast::StmtId ret_id = builder.add_stmt(ret);
+    const ast::StmtId statements[] = {call_id, ret_id};
+    ast::Stmt root;
+    root.kind = ast::StmtKind::Block;
+    root.offset = 0;
+    root.kids = builder.add_stmt_children(statements);
+    ast::Method caller;
+    caller.name = builder.intern("_启动子程序");
+    caller.tag = 0x04010002u;
+    caller.owner = 0x09010000u;
+    caller.attr = 0;
+    caller.ret_type = 0x80000301u;
+    caller.body = builder.add_stmt(root);
+    caller.extra.origin = static_cast<std::uint8_t>(ast::Origin::FromTxt);
+    program.methods.push_back(caller);
+
+    ast::Assembly local;
+    local.name = builder.intern("main");
+    local.tag = 0x09010000u;
+    local.methods = ast::Range{0, 2};
+    program.assemblies.push_back(local);
+    ast::Assembly foreign;
+    foreign.name = builder.intern("ForeignClass");
+    foreign.tag = 0x49A28D05u;
+    foreign.base = 0xFFFFFFFFu;
+    foreign.methods = ast::Range{1, 1};
+    program.assemblies.push_back(foreign);
+
+    writer::FromTxtMeta meta;
+    meta.program_type = 1;
+    meta.name = "old_flat";
+    meta.faithful.symbol_names =
+        w50k_single_symbol_segment(0x04A2F982u, "Foo");
+    writer::ContainerWriteRequest request;
+    request.program = &program;
+    request.from_txt = &meta;
+    auto written = writer::write_container(request);
+    if (!written.ok()) {
+        remove_directory_tree(directory);
+        return fail("w50k flat check: 写 .e: " +
+                    written.status().to_string());
+    }
+    if (auto status = common::write_all(path, written.value());
+        !status.ok()) {
+        remove_directory_tree(directory);
+        return status;
+    }
+    const CliResult checked = run_cli({"check", path});
+    remove_directory_tree(directory);
+    if (checked.code != 0 ||
+        checked.out.find("errors=0") == std::string::npos ||
+        checked.err.find("回绑歧义") != std::string::npos ||
+        checked.err.find("BIND_MODULE_SYMBOL") != std::string::npos ||
+        checked.out.find("BIND_MODULE_SYMBOL") != std::string::npos) {
+        return fail("w50k flat check: 未按本地优先回绑 code=" +
+                    std::to_string(checked.code) + " out=" + checked.out +
+                    " err=" + checked.err);
+    }
+    return {};
+}
+
 // 未绑定 Module（无可回绑实现）的 codegen 诊断必须含方法名、TAG、
 // lib=0xFFFE，并把 19B 声明桩分类为“无实现体”，不得泛化成 statement 未实现。
 Status test_w50k_module_unbound_diagnostic() {
@@ -3078,6 +3540,18 @@ constexpr TestCase kW50Tests[] = {
      &test_w50k_symbol_0x49_alias_registration},
     {"symbol_module_stale_class_rebind", TestGroup::kAst,
      &test_w50k_symbol_module_stale_class_rebind},
+    {"symbol_dll_rebind", TestGroup::kAst,
+     &test_w50k_symbol_dll_rebind},
+    {"symbol_dll_rebind_ambiguous", TestGroup::kAst,
+     &test_w50k_symbol_dll_rebind_ambiguous},
+    {"symbol_dll_check_rebinds", TestGroup::kEmit,
+     &test_w50k_symbol_dll_check_rebinds},
+    {"symbol_module_flat_local_first", TestGroup::kAst,
+     &test_w50k_symbol_module_flat_local_first},
+    {"symbol_module_flat_ambiguous_kept", TestGroup::kAst,
+     &test_w50k_symbol_module_flat_ambiguous_kept},
+    {"symbol_flat_check_rebinds", TestGroup::kEmit,
+     &test_w50k_symbol_flat_check_rebinds},
     {"symbol_module_unbound_diagnostic", TestGroup::kAst,
      &test_w50k_module_unbound_diagnostic},
     {"r15_modwin_bind_old_tag", TestGroup::kAst,

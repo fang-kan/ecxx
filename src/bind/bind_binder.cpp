@@ -3923,7 +3923,9 @@ public:
             methods_by_name,
         const std::unordered_map<std::uint32_t, std::uint32_t>& method_ret,
         const std::unordered_map<std::uint32_t, std::uint32_t>& class_base,
-        SymbolNameRebindStats& stats, bool allow_module_stub_rebind = false)
+        SymbolNameRebindStats& stats, bool allow_module_stub_rebind = false,
+        const std::unordered_set<std::uint32_t>* imported_method_tags = nullptr,
+        bool module_project = false)
         : ast::RecursiveVisitor(program),
           program_(program),
           var_type_(var_type),
@@ -3932,7 +3934,20 @@ public:
           method_ret_by_tag_(method_ret),
           class_base_(class_base),
           allow_module_stub_rebind_(allow_module_stub_rebind),
-          stats_(stats) {}
+          imported_method_tags_(imported_method_tags),
+          module_project_(module_project),
+          stats_(stats) {
+        for (const ast::Assembly& assembly : program.assemblies) {
+            const std::string name = text_of(program, assembly.name);
+            if (is_hidden_internal_name(name) ||
+                name == kHiddenTempModuleName) {
+                hidden_owner_tags_.insert(assembly.tag);
+            }
+        }
+    }
+
+    // 当前遍历的方法 owner（平坦调用的“本类继承链/同类优先”依据）。
+    void set_current_owner(std::uint32_t owner) { current_owner_ = owner; }
 
     void enter_stmt(ast::StmtId, const ast::Stmt& stmt) override {
         if (stmt.kind == ast::StmtKind::CallStmt) {
@@ -4093,6 +4108,99 @@ private:
         return args >= required && args <= method.params.count;
     }
 
+    static bool is_class_assembly_tag(std::uint32_t tag) {
+        return (tag >> 24) == 0x49u;
+    }
+
+    bool owner_in_current_chain(std::uint32_t owner) const {
+        if (owner == 0 || current_owner_ == 0) return false;
+        std::uint32_t current = current_owner_;
+        for (int depth = 0; depth < 64 && current != 0 &&
+                            current != 0xFFFFFFFFu;
+             ++depth) {
+            if (current == owner) return true;
+            const auto found = class_base_.find(current);
+            if (found == class_base_.end()) break;
+            current = found->second;
+        }
+        return false;
+    }
+
+    // 与 Binder::method_is_module_imported 同口径：模块导入方法 TAG 集 /
+    // 0x0C 记录区间 / 隐藏内部程序集名。用于裸名（平坦）调用本地优先。
+    bool method_is_module_imported(std::uint32_t index) const {
+        if (module_project_) return false;
+        if (index >= program_.methods.size()) return false;
+        const ast::Method& method = program_.methods[index];
+        if (method.tag != 0 &&
+            ((imported_method_tags_ != nullptr &&
+              imported_method_tags_->count(method.tag) != 0) ||
+             tag_in_module_record_space(method.tag))) {
+            return true;
+        }
+        return method.owner != 0 &&
+               hidden_owner_tags_.count(method.owner) != 0;
+    }
+
+    // 平坦（无接收者）调用的候选过滤，与 Binder 裸名名称连接口径对齐：
+    //   1. 存在非无关类候选时丢弃不属于当前继承链的 0x49 类方法
+    //      （全部是无关类方法时保留，由后续诊断报无接收者类方法）；
+    //   2. 当前 owner 有同名候选时优先同 owner；
+    //   3. 剩余候选无类方法时本地方法优先于模块导入方法。
+    std::vector<std::uint32_t> filter_flat_candidates(
+        const std::vector<std::uint32_t>& raw) const {
+        std::vector<std::uint32_t> out;
+        out.reserve(raw.size());
+        bool has_non_foreign_class = false;
+        for (const std::uint32_t index : raw) {
+            if (index >= program_.methods.size()) continue;
+            const std::uint32_t owner = program_.methods[index].owner;
+            if (!is_class_assembly_tag(owner) ||
+                owner_in_current_chain(owner)) {
+                has_non_foreign_class = true;
+                break;
+            }
+        }
+        for (const std::uint32_t index : raw) {
+            if (index >= program_.methods.size()) continue;
+            const std::uint32_t owner = program_.methods[index].owner;
+            if (has_non_foreign_class && is_class_assembly_tag(owner) &&
+                !owner_in_current_chain(owner)) {
+                continue;
+            }
+            out.push_back(index);
+        }
+        if (current_owner_ != 0) {
+            std::vector<std::uint32_t> same_owner;
+            for (const std::uint32_t index : out) {
+                if (program_.methods[index].owner == current_owner_) {
+                    same_owner.push_back(index);
+                }
+            }
+            if (!same_owner.empty()) out = std::move(same_owner);
+        }
+        if (out.size() > 1) {
+            bool has_class_candidate = false;
+            for (const std::uint32_t index : out) {
+                if (is_class_assembly_tag(program_.methods[index].owner)) {
+                    has_class_candidate = true;
+                    break;
+                }
+            }
+            if (!has_class_candidate) {
+                std::vector<std::uint32_t> local;
+                local.reserve(out.size());
+                for (const std::uint32_t index : out) {
+                    if (!method_is_module_imported(index)) {
+                        local.push_back(index);
+                    }
+                }
+                if (!local.empty()) out = std::move(local);
+            }
+        }
+        return out;
+    }
+
     // SubPtr（`&方法`）旧 TAG 按名回绑：kind 必须保持 SubPtr（codegen
     // 据此生成方法地址，不能变成普通调用），`bound` 也保持 1。只有目标
     // 唯一且有实现体时才改写；多实现/无实现保持旧 TAG + 诊断，绝不猜。
@@ -4197,10 +4305,13 @@ private:
         const ast::Method* first_any = nullptr;
         std::size_t hits = 0;
         std::size_t impl_hits = 0;
-        for (const std::uint32_t index : found->second) {
+        const std::vector<std::uint32_t> candidates =
+            receiver_type == 0 ? filter_flat_candidates(found->second)
+                               : found->second;
+        for (const std::uint32_t index : candidates) {
             if (index >= program_.methods.size()) continue;
             const ast::Method& method = program_.methods[index];
-            if (!owners.empty() &&
+            if (receiver_type != 0 &&
                 owners.find(method.owner) == owners.end()) {
                 continue;
             }
@@ -4331,6 +4442,10 @@ private:
     const std::unordered_map<std::uint32_t, std::uint32_t>& class_base_;
     // `ec` 模块工程专用：允许回绑到 0x0C 记录区间内的 19B 声明桩。
     const bool allow_module_stub_rebind_ = false;
+    const std::unordered_set<std::uint32_t>* imported_method_tags_ = nullptr;
+    const bool module_project_ = false;
+    std::unordered_set<std::uint32_t> hidden_owner_tags_;
+    std::uint32_t current_owner_ = 0;
     std::unordered_set<ast::RefId> reported_;
     SymbolNameRebindStats& stats_;
 };
@@ -4764,6 +4879,58 @@ void rebind_stale_constant_refs(ast::Program& program,
     }
 }
 
+// 旧 DLL 命令 TAG（DLL 声明表查不到、0x500 符号名回填）按名回绑到现行
+// 声明：同名唯一才改 TAG；0 候选保持原样（check 继续报 BIND_NOT_FOUND），
+// 多候选保持歧义告警不猜。
+void rebind_symbol_named_dll_refs(ast::Program& program,
+                                  SymbolNameRebindStats& stats) {
+    if (program.dlls.empty()) return;
+    std::unordered_set<std::uint32_t> declared_tags;
+    std::unordered_map<ast::StringId, std::vector<std::uint32_t>> by_name;
+    declared_tags.reserve(program.dlls.size() * 2 + 1);
+    by_name.reserve(program.dlls.size() * 2 + 1);
+    for (const ast::DllDecl& dll : program.dlls) {
+        if (dll.tag == 0) continue;
+        declared_tags.insert(dll.tag);
+        if (dll.name != 0) by_name[dll.name].push_back(dll.tag);
+    }
+    for (ast::Ref& ref : program.arena.refs) {
+        if (ref.kind != ast::RefKind::Dll || !ref.symbol_named) continue;
+        if (ref.name == 0) continue;
+        if (declared_tags.count(ref.tag) != 0) {
+            ref.symbol_named = 0;
+            continue;
+        }
+        const auto found = by_name.find(ref.name);
+        if (found == by_name.end() || found->second.empty()) {
+            ++stats.unresolved_dll_refs;
+            continue;
+        }
+        if (found->second.size() != 1) {
+            ++stats.ambiguous_dll_refs;
+            if (stats.warnings.size() < 32) {
+                stats.warnings.push_back(
+                    "0x500 符号名 DLL 命令回绑歧义：\"" +
+                    text_of(program, ref.name) + "\" 在 DLL 命令表有 " +
+                    std::to_string(found->second.size()) +
+                    " 个同名声明（旧 TAG " + hex_tag(ref.tag) + "）");
+            }
+            continue;
+        }
+        const std::uint32_t current = found->second.front();
+        if (symbol_rebind_debug_enabled()) {
+            std::fprintf(stderr,
+                         "debug-symbol-rebind-dll: old=0x%08X new=0x%08X "
+                         "name=\"%s\"\n",
+                         ref.tag, current,
+                         text_of(program, ref.name).c_str());
+        }
+        ref.tag = current;
+        ref.symbol_named = 0;
+        ++stats.dll_refs;
+    }
+}
+
 // 编排入口包装（Binder 类保持只在本 TU 可见；行为与原 bind.cpp 直接构造一致）。
 void run_binder(ast::Program& program, Symbols& symbols,
                 const BindOptions& options, BindResult& result) {
@@ -4789,9 +4956,15 @@ using namespace bind_detail;
 SymbolNameRebindStats resolve_symbol_name_refs(
     ast::Program& program,
     const std::unordered_set<std::uint32_t>* skip_method_tags,
-    bool allow_module_stub_rebind) {
+    bool allow_module_stub_rebind,
+    const std::unordered_set<std::uint32_t>* imported_method_tags,
+    bool module_project) {
     SymbolNameRebindStats stats;
     stats.type_aliases = program.type_code_aliases.size();
+
+    // 旧 DLL 命令 TAG 按 0x500 符号名回绑到现行 DLL 声明表（先于模块方法，
+    // 与模块导入后的声明表一致）。
+    rebind_symbol_named_dll_refs(program, stats);
 
     std::unordered_set<std::uint32_t> declared_tags;
     std::unordered_map<std::uint32_t, std::uint32_t> var_type;
@@ -4895,13 +5068,15 @@ SymbolNameRebindStats resolve_symbol_name_refs(
     ModuleSymbolRebinder module_rebinder(program, var_type, alias_target,
                                          methods_by_name, method_ret_by_tag,
                                          class_base, stats,
-                                         allow_module_stub_rebind);
+                                         allow_module_stub_rebind,
+                                         imported_method_tags, module_project);
     // RecursiveVisitor 是前序遍历：外层链式调用（`a.m().n(...)`）先于内层
     // 接收者调用 `m()` 处理，首次扫描时接收者仍是 Module，静态类型不可定。
     // 内层绑定后重跑，外层才能解析。循环到不再新增绑定为止（上限 3 轮，
     // 覆盖 `a.m().n().o()` 之类两层以上链；永久失败只统计/警告一次）。
     const auto rebind_one = [&](const ast::Method& method) {
         module_rebinder.reset();
+        module_rebinder.set_current_owner(method.owner);
         module_rebinder.visit_stmt(method.body);
     };
     for (int pass = 0; pass < 3; ++pass) {

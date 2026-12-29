@@ -1810,8 +1810,18 @@ common::Result<ast::Program> load_exe_program_e(
     // `.e`/txt）。模块导入已按 tag_map 重映射消费者引用；这里处理剩余的
     // “符号 TAG”（类型别名、局部变量、模块方法）按名绑定。
     {
+        const std::vector<std::uint32_t> imported_tags =
+            collect_e_module_method_tags(program.value(), module_info,
+                                         module_import);
+        const std::unordered_set<std::uint32_t> imported_tag_set(
+            imported_tags.begin(), imported_tags.end());
+        const bool module_project =
+            program_type_out != nullptr && *program_type_out == 1000;
         const bind::SymbolNameRebindStats rebound =
-            bind::resolve_symbol_name_refs(program.value());
+            bind::resolve_symbol_name_refs(
+                program.value(), &imported_tag_set,
+                /*allow_module_stub_rebind=*/false, &imported_tag_set,
+                module_project);
         for (const std::string& warning : rebound.warnings) {
             err << "exe: warning: " << warning << "\n";
         }
@@ -1826,6 +1836,9 @@ common::Result<ast::Program> load_exe_program_e(
                 << " unresolved_methods=" << rebound.unresolved_module_refs
                 << " unimplemented_methods="
                 << rebound.unimplemented_module_refs
+                << " dlls=" << rebound.dll_refs
+                << " ambiguous_dlls=" << rebound.ambiguous_dll_refs
+                << " unresolved_dlls=" << rebound.unresolved_dll_refs
                 << " members=" << rebound.member_refs
                 << " ambiguous_members=" << rebound.ambiguous_member_refs
                 << " unresolved_members=" << rebound.unresolved_member_refs

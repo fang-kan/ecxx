@@ -892,7 +892,8 @@ int check_e_command(std::string_view path, bool json_output,
         const std::unordered_set<std::uint32_t> imported_tag_set(
             imported_tags.begin(), imported_tags.end());
         const bind::SymbolNameRebindStats rebound =
-            bind::resolve_symbol_name_refs(program, &imported_tag_set);
+            bind::resolve_symbol_name_refs(program, &imported_tag_set, false,
+                                           &imported_tag_set);
         for (const std::string& warning : rebound.warnings) {
             err << "check: warning: " << warning << "\n";
         }

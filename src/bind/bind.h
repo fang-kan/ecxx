@@ -273,6 +273,10 @@ struct SymbolNameRebindStats {
     std::size_t constant_refs = 0;
     std::size_t ambiguous_constant_refs = 0;
     std::size_t unresolved_constant_refs = 0;
+    // 旧 DLL 命令 TAG（0x500 符号名）按“当前 DLL 声明表同名唯一”回绑。
+    std::size_t dll_refs = 0;
+    std::size_t ambiguous_dll_refs = 0;
+    std::size_t unresolved_dll_refs = 0;
     // owner 收窄（旧块序号 delta 对齐当前模块常量区间）统计。
     std::size_t constant_owner_blocks = 0;
     std::size_t constant_owner_ambiguous_blocks = 0;
@@ -330,7 +334,11 @@ ConstantRecoveryReport recover_missing_constants(
 // Ref::symbol_named 的引用）：
 //   1. 变量：方法参数/局部 → 程序集成员 → 全局，按名唯一匹配；
 //   2. 模块方法：`RefKind::Module` 按名 + 接收者声明类（沿继承链）消歧，
-//      平坦调用要求全程序同名方法唯一；多候选不猜，记歧义告警。
+//      平坦调用先按与裸名名称连接一致的规则过滤（丢弃无关 0x49 类方法、
+//      同类优先、本地方法优先于模块导入方法），再要求唯一有实现体；
+//      多候选不猜，记歧义告警；
+//   3. DLL 命令：`RefKind::Dll` 按 0x500 符号名匹配当前 DLL 声明表，同名
+//      唯一则回绑到声明 TAG。
 // 只重写 exe/check 的合并 AST，不写回 `.e`/txt。
 // skip_method_tags：调用方已知其引用已无 symbol_named（模块导入克隆体），
 // 阶段 1 的变量按名回绑对这些方法为空转，可直接跳过（不影响回绑结果）。
@@ -338,10 +346,15 @@ ConstantRecoveryReport recover_missing_constants(
 // 允许把 0x500 旧 TAG 回绑到“唯一同名 + 签名匹配 + TAG 落在 0x0C 模块记录
 // 空间”的 19B 声明桩（目标可确定，`.ec` 只记录引用、由消费者经依赖模块
 // 解析）。check/exe 必须保持 false：非模块工程回绑到无实现体桩会发射空调用。
+// imported_method_tags：模块导入方法 TAG 集（本地优先判定用；nullptr 时
+// 退化到 0x0C 记录区间/隐藏程序集名判据）。module_project 对齐
+// BindOptions::module_project：模块工程编译时其源码方法全部视为本地。
 SymbolNameRebindStats resolve_symbol_name_refs(
     ast::Program& program,
     const std::unordered_set<std::uint32_t>* skip_method_tags = nullptr,
-    bool allow_module_stub_rebind = false);
+    bool allow_module_stub_rebind = false,
+    const std::unordered_set<std::uint32_t>* imported_method_tags = nullptr,
+    bool module_project = false);
 
 // 文本工程专用：bind 完成后归一化 `窗口X.程序集成员` 为直接变量引用。
 // txt 通路 bind 早于 `text::assign_window_tags`（窗口 self_tag 仍是 0），

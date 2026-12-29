@@ -1833,7 +1833,8 @@ int ec_command(CommandContext& context) {
     {
         const bind::SymbolNameRebindStats rebound =
             bind::resolve_symbol_name_refs(program, nullptr,
-                                           /*allow_module_stub_rebind=*/true);
+                                           /*allow_module_stub_rebind=*/true,
+                                           nullptr, /*module_project=*/true);
         for (const std::string& warning : rebound.warnings) {
             context.err << kProgramName << ": ec: warning: " << warning
                         << "\n";

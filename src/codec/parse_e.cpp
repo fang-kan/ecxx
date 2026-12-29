@@ -614,9 +614,16 @@ private:
         } else if (lib == kLibDll) {
             ref.kind = RefKind::Dll;
             const auto found = names_.dlls.find(tag);
-            ref.name = found != names_.dlls.end()
-                           ? found->second
-                           : intern("dll#" + std::to_string(tag));
+            if (found != names_.dlls.end()) {
+                ref.name = found->second;
+            } else if (const StringId symbol = symbol_name(tag); symbol != 0) {
+                // DLL 声明表里没有、但 0x500 有名字（旧 DLL TAG）：
+                // 回填符号名供 exe/check 按名回绑到现行声明（与常量/方法同口径）。
+                ref.name = symbol;
+                ref.symbol_named = 1;
+            } else {
+                ref.name = intern("dll#" + std::to_string(tag));
+            }
         } else if (lib != 0 && lib < names_.libraries.size()) {
             ref.kind = RefKind::Lib;
             ref.name = names_.libraries[lib];
