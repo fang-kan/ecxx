@@ -2,6 +2,7 @@
 #include "cli/tests/self_test_common.h"
 
 #include "common/json.h"
+#include "libmeta/reader.h"
 #include "text/resource_manifest.h"
 
 #include <filesystem>
@@ -1403,6 +1404,92 @@ Status make_run_project(const std::string& directory, int program_type,
     return status;
 }
 
+// 盒式对象（e2ee `存取键值表`）变量整体赋值必须按 ECL 克隆协议：
+// `retMap ＝ map`（参考参数）与 `m2 ＝ m1` 都要深拷贝源对象，不能把
+// 4B 块指针浅拷贝；旧实现让被调方退出时 MFree 源块，调用方留悬空块，
+// `map.取文本` 解引用空对象 AV（master_1228_box_dynamic(1).e）。
+Status test_run_e2ee_boxed_assign_clone() {
+    if (!libmeta::load_library("e2ee").ok()) return {};
+    const std::string directory = fresh_project("e2ee_box_clone");
+    const std::string code_dir = common::path_join(directory, "代码");
+    auto wide = common::utf8_to_wide(code_dir);
+    if (!wide.ok()) return wide.status();
+    std::error_code error;
+    std::filesystem::create_directories(
+        std::filesystem::path(wide.value()), error);
+    if (error) {
+        return fail("e2ee_box_clone: create code dir failed: " +
+                    std::to_string(error.value()));
+    }
+    const std::string config =
+        "{\n"
+        "    \"程序类型\": 1,\n"
+        "    \"名称\": \"e2ee_box_clone\",\n"
+        "    \"支持库\": [\"krnln\", \"e2ee\"],\n"
+        "    \"模块\": []\n"
+        "}\n";
+    const std::string code =
+        ".版本 2\n.支持库 krnln\n.支持库 e2ee\n"
+        ".程序集 main\n"
+        ".子程序 _启动子程序, 整数型\n"
+        ".局部变量 map, 存取键值表\n"
+        ".局部变量 m1, 存取键值表\n"
+        ".局部变量 m2, 存取键值表\n"
+        ".局部变量 ok, 逻辑型\n"
+        "ok ＝ 填充数据 (map)\n"
+        "m1 ＝ 创建键值表 (“a”, 1)\n"
+        "m2 ＝ m1\n"
+        "m1.置整数 (“a”, 2)\n"
+        "标准输出 (, “ok=”, 到文本 (ok), “ time=”, map.取文本 (“time”), "
+        "“ m1=”, m1.到JSON (假, , , , ), “ m2=”, m2.到JSON (假, , , , ), "
+        "字符 (10))\n"
+        "返回 (0)\n"
+        ".子程序 填充数据, 逻辑型\n"
+        ".参数 retMap, 存取键值表, 参考\n"
+        ".局部变量 map, 存取键值表\n"
+        ".局部变量 jsonText, 文本型\n"
+        "jsonText ＝ 子文本替换 (“{`time`:`2026-12-29`}”, “`”, #引号, , , 真)\n"
+        "map.从JSON载入 (jsonText, , , )\n"
+        "retMap ＝ map\n"
+        "返回 (真)\n";
+    Status status = write_text_file(
+        common::path_join(directory, "配置.config.json"), config);
+    if (status.ok()) {
+        status = write_text_file(
+            common::path_join(code_dir, "main.static.e.txt"), code);
+    }
+    if (!status.ok()) {
+        remove_directory_tree(directory);
+        return status;
+    }
+    const CliResult result = run_cli({"test", directory, "--json"});
+    if (result.code != 0) {
+        remove_directory_tree(directory);
+        return fail("e2ee_box_clone: rc=" + std::to_string(result.code) +
+                    " out=" + result.out + " err=" + result.err);
+    }
+    auto parsed = common::json::parse(result.out);
+    const common::json::Value* run =
+        parsed.ok() && parsed.value().is_object()
+            ? parsed.value().find("run")
+            : nullptr;
+    const common::json::Value* stdout_value =
+        run != nullptr ? run->find("stdout") : nullptr;
+    const std::string out = stdout_value != nullptr &&
+                                    stdout_value->is_string()
+                                ? stdout_value->as_string()
+                                : std::string();
+    if (out.find("ok=真 time=2026-12-29 "
+                 "m1={\"a\":2} m2={\"a\":1}") == std::string::npos ||
+        result.out.find("unhandled exception") != std::string::npos) {
+        remove_directory_tree(directory);
+        return fail("e2ee_box_clone: 输出不符合 ECL 克隆语义: " + result.out +
+                    " err=" + result.err);
+    }
+    remove_directory_tree(directory);
+    return {};
+}
+
 Status test_run_console_trace_json() {
     const std::string directory = fresh_project("run_trace");
     const std::string code =
@@ -1706,6 +1793,8 @@ constexpr TestCase kB102Tests[] = {
     // 2026-12-05：`ecxx run` 一键调试运行（JSON/错误位置/超时/模块/DLL）。
     {"test_console_trace_json", TestGroup::kCli,
      &test_run_console_trace_json},
+    {"test_e2ee_boxed_assign_clone", TestGroup::kCli,
+     &test_run_e2ee_boxed_assign_clone},
     {"test_error_timeout_checkfail", TestGroup::kCli,
      &test_run_error_and_timeout},
     {"test_module_dll", TestGroup::kCli, &test_run_module_dll},

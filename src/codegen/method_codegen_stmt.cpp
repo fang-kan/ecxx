@@ -3241,6 +3241,81 @@ common::Result<bool> try_emit_self_addsub_const(Context& ctx,
     return true;
 }
 
+// 第三方/模块库「盒式对象」变量整体赋值：ECL 不是 4B 浅拷贝，而是
+//   1) 克隆源到新 4B 块（MMalloc(4) + 类型复制命令 state bit7）；
+//   2) 释放并 MFree 目标旧块；
+//   3) 把新块指针写回目标槽（含 `参考 盒式对象` 参数的调用方槽）。
+// 证据：ECL 1.2.5.7 编译 `retMap ＝ map`（`参数 retMap, 存取键值表, 参考`）
+// 生成 `MMalloc(4)` → `_e2ee_mapClone(new, src)` → `_e2ee_mapRelease(old)` →
+// `MFree(old)` → 写回目标槽（`tmp/jmap_probe_ecl.obj`）。旧实现落入通用
+// 标量存储，把源槽里的 4B 块指针直接写入目标槽；被调方退出时 MFree 自己
+// 的块，调用方槽留下悬空指针，`map.取文本` 收到空对象后解引用 AV
+// （master_1228_box_dynamic(1).e `/customs/smft/container/...`）。
+common::Status emit_support_box_clone_assign(
+    Context& ctx, const LValue& target, const SupportBoxInfo& box,
+    ast::ExprId source_expr) {
+    X86Emitter& e = ctx.emitter;
+    StructLayout lifecycle;
+    lifecycle.type_code = box.type_code;
+    lifecycle.from_support_element = true;
+    lifecycle.lifecycle_copy = box.copy;
+    lifecycle.lifecycle_dtor = box.dtor;
+
+    // targetSlotAddr（局部/全局槽地址或参考参数调用方槽地址）压栈保存。
+    if (auto status = emit_lvalue_storage(ctx, target, Reg::edx);
+        !status.ok()) {
+        return status;
+    }
+    e.push_r32(Reg::edx);
+    // 源盒式变量求值得到其 4B 块指针。
+    if (auto status = emit_expr(ctx, source_expr, 0); !status.ok()) {
+        return status;
+    }
+    e.push_r32(Reg::eax);  // [esp]=srcBlock [esp+4]=targetSlotAddr
+
+    // newBlock = MMalloc(4)。
+    e.push_imm32(4);
+    emit_heap_call(ctx, "_krnl_MMalloc");
+    e.add_r32_imm32(Reg::esp, 4);
+    e.push_r32(Reg::eax);  // [esp]=newBlock [esp+4]=srcBlock [esp+8]=targetSlotAddr
+
+    // 复制命令 args[0]=newBlock（目标）、args[1]=srcBlock（源）。
+    e.mov_r32_mem(Reg::ecx, mem(Reg::esp, 0));
+    e.mov_r32_mem(Reg::edx, mem(Reg::esp, 4));
+    if (auto status =
+            emit_support_copy_call(ctx, lifecycle, Reg::ecx, Reg::edx);
+        !status.ok()) {
+        return status;
+    }
+
+    // 释放目标旧块：oldBlock = *targetSlotAddr（为空则跳过）。
+    const LabelId no_old = e.create_label();
+    e.mov_r32_mem(Reg::eax, mem(Reg::esp, 8));
+    e.mov_r32_mem(Reg::eax, mem(Reg::eax));
+    e.test_r32_r32(Reg::eax, Reg::eax);
+    e.jcc_label(Condition::e, no_old);
+    e.push_r32(Reg::eax);  // 保存 oldBlock 供析构/MFree
+    if (box.dtor != kNoLifecycleCommand) {
+        if (auto status =
+                emit_support_lifecycle_call(ctx, lifecycle, Reg::eax, false);
+            !status.ok()) {
+            return status;
+        }
+    }
+    e.pop_r32(Reg::eax);
+    e.push_r32(Reg::eax);
+    emit_heap_call(ctx, "_krnl_MFree");
+    e.add_r32_imm32(Reg::esp, 4);
+    e.bind_label(no_old);
+
+    // 安装 newBlock 到目标槽。
+    e.pop_r32(Reg::eax);                    // newBlock
+    e.add_r32_imm32(Reg::esp, 4);           // 丢弃 srcBlock
+    e.pop_r32(Reg::edx);                    // targetSlotAddr
+    e.mov_mem_r32(mem(Reg::edx), Reg::eax);
+    return {};
+}
+
 }  // namespace
 
 common::Status emit_assign(Context& ctx, const ast::Stmt& stmt) {
@@ -3387,6 +3462,37 @@ common::Status emit_assign(Context& ctx, const ast::Stmt& stmt) {
         if (target_code.ok() &&
             ctx.data_layout.find_struct(target_code.value()) != nullptr) {
             return emit_struct_assign(ctx, stmt.expr_a, stmt.expr_b);
+        }
+        // 盒式对象变量整体赋值：源为盒式变量时按 ECL 克隆协议；源为
+        // 调用返回等临时值时不走这里（保持原有所有权传递路径）。
+        const ast::Expr* value_expr = ast::expr_at(ctx.program, stmt.expr_b);
+        if (target_code.ok() && value_expr != nullptr &&
+            value_expr->kind == ast::ExprKind::RefExpr) {
+            const ast::Ref* source_ref =
+                ast::ref_at(ctx.program, value_expr->ref);
+            auto source_code = expression_type_code(ctx, stmt.expr_b, 0);
+            SupportBoxInfo target_box;
+            SupportBoxInfo source_box;
+            if (source_ref != nullptr &&
+                source_ref->kind == ast::RefKind::Variable &&
+                source_code.ok() &&
+                find_support_box_info(ctx.program, target_code.value(),
+                                      &target_box) &&
+                find_support_box_info(ctx.program, source_code.value(),
+                                      &source_box) &&
+                target_box.type_code == source_box.type_code &&
+                target_box.copy != kNoLifecycleCommand) {
+                auto target_lv = resolve_lvalue(ctx, stmt.expr_a);
+                if (!target_lv.ok()) return target_lv.status();
+                const LValue& lv = target_lv.value();
+                const bool target_is_local_or_global =
+                    lv.is_global || lv.slot.param_index == 0xFFFFFFFFu;
+                if (lv.member_expr == 0 && !lv.is_member && !lv.is_array &&
+                    (target_is_local_or_global || lv.slot.is_reference)) {
+                    return emit_support_box_clone_assign(
+                        ctx, lv, target_box, stmt.expr_b);
+                }
+            }
         }
     }
     // W20b2 阶段 2a：数组源不得隐式退化为块指针赋给标量左值。

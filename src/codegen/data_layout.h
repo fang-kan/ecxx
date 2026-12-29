@@ -344,6 +344,10 @@ struct SupportBoxInfo {
     std::uint32_t type_code = 0;
     std::uint32_t ctor = kNoLifecycleCommand;
     std::uint32_t dtor = kNoLifecycleCommand;
+    // CMD_INFO.state bit7（对象复制/克隆命令，如 e2ee `克隆对象`）：
+    // ECL 盒式对象变量整体赋值 `a ＝ b` 走 MMalloc(4) + 复制命令克隆
+    // 源对象，不是 4B 浅拷贝。
+    std::uint32_t copy = kNoLifecycleCommand;
 };
 
 // 命中时填充 out 并返回 true；否则返回 false（类型不是盒式对象/元数据

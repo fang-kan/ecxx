@@ -1358,22 +1358,28 @@ bool find_support_box_info(const ast::Program& program,
     }
     std::uint32_t ctor = kNoLifecycleCommand;
     std::uint32_t dtor = kNoLifecycleCommand;
+    std::uint32_t copy = kNoLifecycleCommand;
     for (const std::uint32_t command_index : entry.type->cmd_indices) {
         if (command_index >= entry.library->commands.size()) continue;
         const std::uint16_t state =
             entry.library->commands[command_index].state;
-        // CMD_INFO.state bit9/bit8 = 对象构造/析构命令（krnln-abi §4.2）。
+        // CMD_INFO.state bit9/bit8 = 对象构造/析构命令（krnln-abi §4.2）；
+        // bit7 = 对象复制/克隆命令（CT_IS_OBJ_COPY_CMD）。
         if (ctor == kNoLifecycleCommand && (state & 0x200u) != 0) {
             ctor = command_index;
         }
         if (dtor == kNoLifecycleCommand && (state & 0x100u) != 0) {
             dtor = command_index;
         }
+        if (copy == kNoLifecycleCommand && (state & 0x80u) != 0) {
+            copy = command_index;
+        }
     }
     if (ctor == kNoLifecycleCommand) return false;
     out->type_code = code;
     out->ctor = ctor;
     out->dtor = dtor;
+    out->copy = copy;
     return true;
 }
 
